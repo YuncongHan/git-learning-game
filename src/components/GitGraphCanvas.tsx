@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { getAheadBehind, resolveHeadCommitId } from '../engine/dag';
 import type { CommitId, CommitNode, GitRepoState } from '../engine/types';
+import { useI18n } from '../i18n/I18nContext';
 import { computeDagLayout, NODE_RADIUS } from '../visualization/dagLayout';
 import type { DagGraphLayout, LayoutNode } from '../visualization/dagLayout';
 
@@ -32,6 +33,8 @@ interface DagSvgProps {
   source: 'local' | 'remote';
   highlightedIds: Set<CommitId>;
   emptyMessage: string;
+  unbornHint: string;
+  commitTooltipHint: string;
   onSelectCommit: (commit: CommitNode, source: 'local' | 'remote') => void;
 }
 
@@ -40,6 +43,8 @@ function DagSvg({
   source,
   highlightedIds,
   emptyMessage,
+  unbornHint,
+  commitTooltipHint,
   onSelectCommit,
 }: DagSvgProps) {
   const lane0MaxBadges = layout.nodes
@@ -52,12 +57,7 @@ function DagSvg({
     if (layout.isUnborn && layout.unbornBranchName) {
       return (
         <div className="touch-scroll w-full overflow-x-auto">
-          <svg
-            width={460}
-            height={145}
-            viewBox="0 0 460 145"
-            className="block select-none"
-          >
+          <svg width={480} height={145} viewBox="0 0 480 145" className="block select-none">
             <g transform="translate(120, 88)">
               <g transform="translate(0, -48)">
                 <rect
@@ -130,7 +130,7 @@ function DagSvg({
                 unborn
               </text>
               <text x={32} y={4} fill="#94A3B8" fontSize={11.5}>
-                仓库已初始化！执行 git add 与 git commit 生成 c1
+                {unbornHint}
               </text>
             </g>
           </svg>
@@ -215,6 +215,7 @@ function DagSvg({
               node={node}
               source={source}
               isHighlighted={highlightedIds.has(node.id)}
+              tooltipHint={commitTooltipHint}
               onClick={() => onSelectCommit(node.commit, source)}
             />
           ))}
@@ -228,10 +229,17 @@ interface CommitNodeSvgProps {
   node: LayoutNode;
   source: 'local' | 'remote';
   isHighlighted: boolean;
+  tooltipHint: string;
   onClick: () => void;
 }
 
-function CommitNodeSvg({ node, source, isHighlighted, onClick }: CommitNodeSvgProps) {
+function CommitNodeSvg({
+  node,
+  source,
+  isHighlighted,
+  tooltipHint,
+  onClick,
+}: CommitNodeSvgProps) {
   const pillBaseY = -NODE_RADIUS - 14;
 
   return (
@@ -240,7 +248,7 @@ function CommitNodeSvg({ node, source, isHighlighted, onClick }: CommitNodeSvgPr
       className="dag-node-group cursor-pointer"
       onClick={onClick}
     >
-      <title>{`${node.id} (${node.commit.hash}) — ${node.commit.message}\n点击查看提交详情与文件快照`}</title>
+      <title>{`${node.id} (${node.commit.hash}) — ${node.commit.message}\n${tooltipHint}`}</title>
 
       {node.badges.map((badge, idx) => {
         const yOff = pillBaseY - idx * 24;
@@ -451,6 +459,7 @@ export function GitGraphCanvas({
   onSelectCommit,
   onOpenPrModal,
 }: GitGraphCanvasProps) {
+  const { tr } = useI18n();
   const [remoteManuallyExpanded, setRemoteManuallyExpanded] = useState(false);
 
   const hasConfiguredRemote = Object.keys(repoState.remotes).length > 0;
@@ -516,29 +525,32 @@ export function GitGraphCanvas({
 
   const syncStatus = useMemo(() => {
     if (!hasConfiguredRemote) {
-      return { label: '未关联 origin', tone: 'amber' as const };
+      return { label: tr('未关联 origin', 'Unlinked origin'), tone: 'amber' as const };
     }
     if (!repoState.remoteRepo) {
-      return { label: '远端为空', tone: 'slate' as const };
+      return { label: tr('远端为空', 'Empty remote'), tone: 'slate' as const };
     }
     const localMain = repoState.branches.main ?? resolveHeadCommitId(repoState);
     const remoteMain = repoState.remoteRepo.branches.main ?? null;
     if (localMain && remoteMain && localMain === remoteMain) {
-      return { label: '已同步 ✓', tone: 'emerald' as const };
+      return { label: tr('已同步 ✓', 'Synced ✓'), tone: 'emerald' as const };
     }
     const combined = { ...repoState.remoteRepo.commits, ...repoState.commits };
     const { ahead, behind } = getAheadBehind(combined, localMain, remoteMain);
     if (ahead > 0 && behind > 0) {
-      return { label: `分叉 (+${ahead}/-${behind})`, tone: 'rose' as const };
+      return {
+        label: tr(`分叉 (+${ahead}/-${behind})`, `Diverged (+${ahead}/-${behind})`),
+        tone: 'rose' as const,
+      };
     }
     if (ahead > 0) {
-      return { label: `本地领先 +${ahead}`, tone: 'sky' as const };
+      return { label: tr(`本地领先 +${ahead}`, `Ahead +${ahead}`), tone: 'sky' as const };
     }
     if (behind > 0) {
-      return { label: `远端领先 +${behind}`, tone: 'amber' as const };
+      return { label: tr(`远端领先 +${behind}`, `Behind -${behind}`), tone: 'amber' as const };
     }
-    return { label: '已关联', tone: 'slate' as const };
-  }, [hasConfiguredRemote, repoState]);
+    return { label: tr('已关联', 'Linked'), tone: 'slate' as const };
+  }, [hasConfiguredRemote, repoState, tr]);
 
   const syncToneStyles = {
     emerald: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/35',
@@ -556,7 +568,7 @@ export function GitGraphCanvas({
           <div className="flex items-center gap-2">
             <HardDrive className="h-4 w-4 text-sky-400" />
             <h2 className="text-xs font-semibold tracking-wide text-slate-100">
-              本地版本库 (Local DAG)
+              {tr('本地版本库 (Local DAG)', 'Local Repository (DAG)')}
             </h2>
             {repoState.initialized ? (
               <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 ring-1 ring-sky-500/30">
@@ -564,7 +576,7 @@ export function GitGraphCanvas({
               </span>
             ) : (
               <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                未初始化
+                {tr('未初始化', 'Uninitialized')}
               </span>
             )}
           </div>
@@ -572,17 +584,19 @@ export function GitGraphCanvas({
           <div className="hidden flex-wrap items-center gap-3 text-[10.5px] text-slate-400 sm:flex">
             <span className="flex items-center gap-1">
               <span className="h-2.5 w-2.5 rounded-full border-2 border-sky-400 bg-slate-950" />
-              提交
+              {tr('提交', 'Commit')}
             </span>
             <span className="flex items-center gap-1">
               <span className="h-2.5 w-2.5 rounded-full border border-dashed border-slate-400 bg-slate-950" />
-              游离旧提交
+              {tr('游离旧提交', 'Orphaned')}
             </span>
             <span className="flex items-center gap-1">
               <span className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-400/30 ring-1 ring-amber-400" />
               HEAD
             </span>
-            <span className="hidden text-slate-500 xl:inline">· 点击节点看快照</span>
+            <span className="hidden text-slate-500 xl:inline">
+              {tr('· 点击节点看快照', '· Click node for snapshot')}
+            </span>
           </div>
         </div>
 
@@ -592,7 +606,15 @@ export function GitGraphCanvas({
               layout={localLayout}
               source="local"
               highlightedIds={highlightedSet}
-              emptyMessage="尚未初始化 Git 版本库 — 请在终端输入 `git init`"
+              emptyMessage={tr(
+                '尚未初始化 Git 版本库 — 请在终端输入 `git init`',
+                'Repository not initialized — run `git init` in the terminal',
+              )}
+              unbornHint={tr(
+                '仓库已初始化！执行 git add 与 git commit 生成 c1',
+                'Repo initialized! Run git add & git commit to create c1',
+              )}
+              commitTooltipHint={tr('点击查看提交详情与文件快照', 'Click to inspect commit snapshot')}
               onSelectCommit={onSelectCommit}
             />
           </div>
@@ -625,7 +647,7 @@ export function GitGraphCanvas({
               <CloudOff className="h-4 w-4 shrink-0 text-slate-500" />
             )}
             <h2 className="truncate text-xs font-semibold tracking-wide text-slate-100">
-              远程 GitHub (origin)
+              {tr('远程 GitHub (origin)', 'Remote GitHub (origin)')}
             </h2>
             {repoState.remoteRepo && (
               <span className="hidden items-center gap-1 truncate rounded bg-slate-950/80 px-2 py-0.5 font-mono text-[10px] text-slate-400 ring-1 ring-slate-800 xl:inline-flex">
@@ -672,7 +694,7 @@ export function GitGraphCanvas({
                 <span className="flex flex-wrap items-center gap-1.5">
                   <GitBranch className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                   <span>
-                    远端已有提交，尚未关联 — 运行{' '}
+                    {tr('远端已有提交，尚未关联 — 运行 ', 'Remote has commits but is not linked — run ')}
                     <code className="rounded bg-slate-900 px-1 py-0.5 font-mono text-sky-300">
                       git remote add origin {repoState.remoteRepo.url}
                     </code>
@@ -688,9 +710,17 @@ export function GitGraphCanvas({
                 highlightedIds={highlightedSet}
                 emptyMessage={
                   hasConfiguredRemote
-                    ? '远程仓库目前为空 — 运行 `git push -u origin main` 推送本地历史'
-                    : '尚未关联远程仓库 — 运行 `git remote add origin <url>` 创建远程连接'
+                    ? tr(
+                        '远程仓库目前为空 — 运行 `git push -u origin main` 推送本地历史',
+                        'Remote repository is empty — run `git push -u origin main`',
+                      )
+                    : tr(
+                        '尚未关联远程仓库 — 运行 `git remote add origin <url>` 创建远程连接',
+                        'No remote linked — run `git remote add origin <url>`',
+                      )
                 }
+                unbornHint=""
+                commitTooltipHint={tr('点击查看远端提交快照', 'Click to inspect remote snapshot')}
                 onSelectCommit={onSelectCommit}
               />
             </div>

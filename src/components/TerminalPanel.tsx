@@ -9,6 +9,7 @@ import {
 import { autocompleteInput } from '../engine/autocomplete';
 import { getCurrentBranchName } from '../engine/dag';
 import type { GitRepoState, TerminalLine, TerminalLineType } from '../engine/types';
+import { useI18n } from '../i18n/I18nContext';
 
 interface TerminalPanelProps {
   repoState: GitRepoState;
@@ -41,6 +42,7 @@ export function TerminalPanel({
   onExecute,
   onClear,
 }: TerminalPanelProps) {
+  const { tr } = useI18n();
   const [input, setInput] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [draftInput, setDraftInput] = useState('');
@@ -173,7 +175,7 @@ export function TerminalPanel({
           </div>
           <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
             <TerminalIcon className="h-3.5 w-3.5 text-sky-400" />
-            <span>Git 终端</span>
+            <span>{tr('Git 终端', 'Git Terminal')}</span>
           </div>
           {headLabel && (
             <span
@@ -191,14 +193,16 @@ export function TerminalPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-[11px] text-slate-500">
-          <span className="hidden xl:inline">↑↓ 历史 · Tab 补全</span>
+          <span className="hidden xl:inline">
+            {tr('↑↓ 历史 · Tab 补全', '↑↓ History · Tab Complete')}
+          </span>
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               onClear();
             }}
-            title="清屏 (clear)"
+            title={tr('清屏 (clear)', 'Clear terminal (clear)')}
             className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 cursor-pointer touch-manipulation"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -231,7 +235,7 @@ export function TerminalPanel({
       {/* Tab completion suggestions */}
       {tabSuggestions.length > 1 && (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 bg-slate-900/70 px-3 py-1.5 font-mono text-[11px] text-slate-400">
-          <span className="text-slate-500">补全:</span>
+          <span className="text-slate-500">{tr('补全:', 'Tab:')}</span>
           {tabSuggestions.map((s) => (
             <button
               key={s}
@@ -264,7 +268,7 @@ export function TerminalPanel({
         <button
           type="button"
           onClick={navigateHistoryUp}
-          title="上一条历史命令"
+          title={tr('上一条历史命令', 'Previous command')}
           className="flex h-7 shrink-0 items-center justify-center rounded-md bg-slate-800 px-2 text-xs text-slate-200 active:bg-slate-700 touch-manipulation"
         >
           <ArrowUp className="h-3.5 w-3.5" />
@@ -272,7 +276,7 @@ export function TerminalPanel({
         <button
           type="button"
           onClick={navigateHistoryDown}
-          title="下一条历史命令"
+          title={tr('下一条历史命令', 'Next command')}
           className="flex h-7 shrink-0 items-center justify-center rounded-md bg-slate-800 px-2 text-xs text-slate-200 active:bg-slate-700 touch-manipulation"
         >
           <ArrowDown className="h-3.5 w-3.5" />
@@ -300,7 +304,7 @@ export function TerminalPanel({
         ))}
       </div>
 
-      {/* Command Input Line (text-base on mobile prevents iOS Safari auto-zoom!) */}
+      {/* Command Input Line */}
       <div className="flex shrink-0 items-center gap-2 border-t border-slate-800/90 bg-slate-950/95 px-3 py-2 font-mono">
         <div className="flex shrink-0 items-center gap-1 text-xs select-none sm:text-[13px]">
           <span className="hidden text-sky-400 sm:inline">~/project</span>
@@ -329,13 +333,13 @@ export function TerminalPanel({
             setTabSuggestions([]);
           }}
           onKeyDown={handleKeyDown}
-          placeholder="输入 git 命令，如 git status"
+          placeholder={tr('输入 git 命令，如 git status', 'Type a git command, e.g. git status')}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
           autoCorrect="off"
           enterKeyHint="send"
-          aria-label="Git 命令输入框"
+          aria-label={tr('Git 命令输入框', 'Git command input')}
           className="min-w-0 flex-1 bg-transparent text-base text-slate-100 placeholder:text-slate-600 focus:outline-none sm:text-[13px]"
         />
 
@@ -345,11 +349,11 @@ export function TerminalPanel({
             e.stopPropagation();
             submitCommand();
           }}
-          title="执行命令 (Enter)"
+          title={tr('执行命令 (Enter)', 'Run command (Enter)')}
           className="flex h-8 shrink-0 items-center gap-1 rounded-md bg-sky-500/20 px-2.5 text-xs font-sans font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 cursor-pointer touch-manipulation"
         >
           <CornerDownLeft className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">执行</span>
+          <span className="hidden sm:inline">{tr('执行', 'Run')}</span>
         </button>
       </div>
     </section>

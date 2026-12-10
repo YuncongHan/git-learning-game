@@ -1,3 +1,4 @@
+import type { Language } from '../i18n/types';
 import {
   getCommitRange,
   getCurrentBranchName,
@@ -25,7 +26,13 @@ function makeDefaultRemoteRepo(name: string, url: string): RemoteRepoState {
   };
 }
 
-export function handleRemoteCommand(state: GitRepoState, args: string[]): CommandResult {
+export function handleRemoteCommand(
+  state: GitRepoState,
+  args: string[],
+  lang: Language = 'zh',
+): CommandResult {
+  const L = (zh: string, en: string) => (lang === 'en' ? en : zh);
+
   if (!state.initialized) {
     return {
       nextState: state,
@@ -33,12 +40,11 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
       events: [],
       output: [
         { type: 'error', text: 'fatal: not a git repository (or any of the parent directories): .git' },
-        { type: 'hint', text: '提示：请先执行 `git init` 初始化本地仓库。' },
+        { type: 'hint', text: L('提示：请先执行 `git init` 初始化本地仓库。', 'Hint: Run `git init` first to initialize the local repository.') },
       ],
     };
   }
 
-  // `git remote` or `git remote -v`
   if (args.length === 0 || (args.length === 1 && (args[0] === '-v' || args[0] === '--verbose'))) {
     const verbose = args[0] === '-v' || args[0] === '--verbose';
     const entries = Object.entries(state.remotes);
@@ -47,7 +53,15 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
         nextState: state,
         success: true,
         events: [],
-        output: [{ type: 'muted', text: '(尚未配置任何远程仓库，可使用 `git remote add origin <url>` 添加)' }],
+        output: [
+          {
+            type: 'muted',
+            text: L(
+              '(尚未配置任何远程仓库，可使用 `git remote add origin <url>` 添加)',
+              '(No remotes configured yet. Use `git remote add origin <url>` to add one.)',
+            ),
+          },
+        ],
       };
     }
 
@@ -73,7 +87,13 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
         events: [],
         output: [
           { type: 'error', text: 'usage: git remote add <name> <url>' },
-          { type: 'hint', text: '示例：git remote add origin https://github.com/demo/git-game.git' },
+          {
+            type: 'hint',
+            text: L(
+              '示例：git remote add origin https://github.com/demo/git-game.git',
+              'Example: git remote add origin https://github.com/demo/git-game.git',
+            ),
+          },
         ],
       };
     }
@@ -100,10 +120,24 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
     return {
       nextState,
       success: true,
-      events: [{ type: 'REMOTE_ADD', summary: `已关联远程仓库 ${name} (${url})` }],
+      events: [
+        {
+          type: 'REMOTE_ADD',
+          summary: L(`已关联远程仓库 ${name} (${url})`, `Linked remote ${name} (${url})`),
+        },
+      ],
       output: [
-        { type: 'success', text: `已成功关联远程仓库 "${name}" -> ${url}` },
-        { type: 'muted', text: '提示：远程提交树已显示在右侧下方，可使用 `git fetch` / `git pull` / `git push` 进行同步。' },
+        {
+          type: 'success',
+          text: L(`已成功关联远程仓库 "${name}" -> ${url}`, `Added remote "${name}" -> ${url}`),
+        },
+        {
+          type: 'muted',
+          text: L(
+            '提示：远程提交树已激活，可使用 `git fetch` / `git pull` / `git push` 进行同步。',
+            'Tip: Remote DAG is now linked. Use `git fetch`, `git pull`, or `git push` to sync.',
+          ),
+        },
       ],
     };
   }
@@ -124,7 +158,7 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
       nextState: { ...state, remotes: nextRemotes },
       success: true,
       events: [],
-      output: [{ type: 'info', text: `已移除远程仓库 "${name}"。` }],
+      output: [{ type: 'info', text: L(`已移除远程仓库 "${name}"。`, `Removed remote "${name}".`) }],
     };
   }
 
@@ -134,7 +168,13 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
     events: [],
     output: [
       { type: 'error', text: `error: unknown subcommand: ${args[0]}` },
-      { type: 'hint', text: '支持用法：git remote -v | git remote add <name> <url>' },
+      {
+        type: 'hint',
+        text: L(
+          '支持用法：git remote -v | git remote add <name> <url>',
+          'Supported: git remote -v | git remote add <name> <url>',
+        ),
+      },
     ],
   };
 }
@@ -142,6 +182,7 @@ export function handleRemoteCommand(state: GitRepoState, args: string[]): Comman
 export function performFetch(
   state: GitRepoState,
   remoteNameArg?: string,
+  lang: Language = 'zh',
 ): {
   nextState: GitRepoState;
   output: TerminalOutputLine[];
@@ -149,6 +190,8 @@ export function performFetch(
   events: EngineEvent[];
   remoteName: string;
 } {
+  const L = (zh: string, en: string) => (lang === 'en' ? en : zh);
+
   if (!state.initialized) {
     return {
       nextState: state,
@@ -169,7 +212,13 @@ export function performFetch(
       remoteName,
       output: [
         { type: 'error', text: `fatal: '${remoteName}' does not appear to be a git repository` },
-        { type: 'hint', text: '提示：尚未配置远程仓库，请先运行 `git remote add origin <url>`。' },
+        {
+          type: 'hint',
+          text: L(
+            '提示：尚未配置远程仓库，请先运行 `git remote add origin <url>`。',
+            'Hint: No remote configured yet. Run `git remote add origin <url>` first.',
+          ),
+        },
       ],
     };
   }
@@ -179,7 +228,12 @@ export function performFetch(
     return {
       nextState: state,
       success: true,
-      events: [{ type: 'FETCH', summary: `从 ${remoteName} 拉取更新（空仓库）` }],
+      events: [
+        {
+          type: 'FETCH',
+          summary: L(`从 ${remoteName} 拉取更新（空仓库）`, `Fetched from ${remoteName} (empty repo)`),
+        },
+      ],
       remoteName,
       output: [{ type: 'info', text: `From ${remoteUrl} (remote repository is empty)` }],
     };
@@ -228,7 +282,15 @@ export function performFetch(
   const output: TerminalOutputLine[] =
     refUpdates.length > 0
       ? [{ type: 'info', text: `From ${remoteUrl}` }, ...refUpdates]
-      : [{ type: 'muted', text: `From ${remoteUrl} — 远程引用已是最新。` }];
+      : [
+          {
+            type: 'muted',
+            text: L(
+              `From ${remoteUrl} — 远程引用已是最新。`,
+              `From ${remoteUrl} — remote refs are already up to date.`,
+            ),
+          },
+        ];
 
   return {
     nextState,
@@ -239,8 +301,11 @@ export function performFetch(
         type: 'FETCH',
         summary:
           addedCommitIds.length > 0
-            ? `从 ${remoteName} 获取了 ${addedCommitIds.length} 个新提交`
-            : `从 ${remoteName} 同步了远程分支指针`,
+            ? L(
+                `从 ${remoteName} 获取了 ${addedCommitIds.length} 个新提交`,
+                `Fetched ${addedCommitIds.length} new commit(s) from ${remoteName}`,
+              )
+            : L(`从 ${remoteName} 同步了远程分支指针`, `Synced remote refs from ${remoteName}`),
         affectedCommitIds: addedCommitIds,
       },
     ],
@@ -248,7 +313,13 @@ export function performFetch(
   };
 }
 
-export function handlePushCommand(state: GitRepoState, args: string[]): CommandResult {
+export function handlePushCommand(
+  state: GitRepoState,
+  args: string[],
+  lang: Language = 'zh',
+): CommandResult {
+  const L = (zh: string, en: string) => (lang === 'en' ? en : zh);
+
   if (!state.initialized) {
     return {
       nextState: state,
@@ -264,12 +335,17 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
       success: false,
       events: [],
       output: [
-        { type: 'error', text: 'error: 当前存在未完成的合并或变基操作，请先完成后再推送。' },
+        {
+          type: 'error',
+          text: L(
+            'error: 当前存在未完成的合并或变基操作，请先完成后再推送。',
+            'error: Finish or abort your in-progress merge/rebase before pushing.',
+          ),
+        },
       ],
     };
   }
 
-  // Parse optional flags (-u / --set-upstream) and positional args [remote] [branch]
   const positional: string[] = [];
   let setUpstream = false;
   for (const arg of args) {
@@ -298,7 +374,13 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
       events: [],
       output: [
         { type: 'error', text: `fatal: '${remoteName}' does not appear to be a git repository` },
-        { type: 'hint', text: '提示：请先使用 `git remote add origin <url>` 关联远程仓库。' },
+        {
+          type: 'hint',
+          text: L(
+            '提示：请先使用 `git remote add origin <url>` 关联远程仓库。',
+            'Hint: Link a remote first with `git remote add origin <url>`.',
+          ),
+        },
       ],
     };
   }
@@ -310,7 +392,13 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
       events: [],
       output: [
         { type: 'error', text: 'fatal: You are not currently on a branch (detached HEAD).' },
-        { type: 'hint', text: '请先切回某个分支或显式指定 `git push origin <branch>`。' },
+        {
+          type: 'hint',
+          text: L(
+            '请先切回某个分支或显式指定 `git push origin <branch>`。',
+            'Switch to a branch or specify `git push origin <branch>`.',
+          ),
+        },
       ],
     };
   }
@@ -330,7 +418,15 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: `error: 分支 ${branchName} 还没有任何提交，无法推送。` }],
+      output: [
+        {
+          type: 'error',
+          text: L(
+            `error: 分支 ${branchName} 还没有任何提交，无法推送。`,
+            `error: Branch '${branchName}' has no commits yet to push.`,
+          ),
+        },
+      ],
     };
   }
 
@@ -362,13 +458,11 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
     };
   }
 
-  // Merge commit maps to inspect true ancestry across local & remote
   const combinedCommits: Record<CommitId, CommitNode> = {
     ...remoteRepo.commits,
     ...state.commits,
   };
 
-  // Reject non-fast-forward push if remote has commits not in local history!
   if (remoteTip && !isAncestor(combinedCommits, remoteTip, localTip)) {
     return {
       nextState: state,
@@ -380,13 +474,15 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
         { type: 'error', text: `error: failed to push some refs to '${remoteUrl}'` },
         {
           type: 'hint',
-          text: `hint: 远程仓库 ${remoteName}/${branchName} 包含本地尚未合并的新提交 (${remoteTip})。请先执行 \`git pull ${remoteName} ${branchName}\` 拉取并整合更新，再重新 push！`,
+          text: L(
+            `hint: 远程仓库 ${remoteName}/${branchName} 包含本地尚未合并的新提交 (${remoteTip})。请先执行 \`git pull ${remoteName} ${branchName}\` 拉取并整合更新，再重新 push！`,
+            `hint: Remote ${remoteName}/${branchName} contains work (${remoteTip}) that you do not have locally. Run \`git pull ${remoteName} ${branchName}\` first, then push again.`,
+          ),
         },
       ],
     };
   }
 
-  // Fast-forward push: copy all commits reachable from localTip to remoteRepo
   const reachableFromLocal = getReachableCommitIds(state.commits, [localTip]);
   const pushedIds: CommitId[] = [];
   for (const cid of reachableFromLocal) {
@@ -436,7 +532,10 @@ export function handlePushCommand(state: GitRepoState, args: string[]): CommandR
     events: [
       {
         type: 'PUSH',
-        summary: `推送了 ${pushedCount} 个提交至 ${remoteName}/${branchName}`,
+        summary: L(
+          `推送了 ${pushedCount} 个提交至 ${remoteName}/${branchName}`,
+          `Pushed ${pushedCount} commit(s) to ${remoteName}/${branchName}`,
+        ),
         affectedCommitIds: headId ? [headId] : pushedIds,
       },
     ],

@@ -7,6 +7,7 @@ import { FileEditorModal } from './components/FileEditorModal';
 import { GitGraphCanvas } from './components/GitGraphCanvas';
 import { LevelDrawerModal } from './components/LevelDrawerModal';
 import { MissionCard } from './components/MissionCard';
+import { ProgressSyncModal } from './components/ProgressSyncModal';
 import { PullRequestModal } from './components/PullRequestModal';
 import { RebaseSquashModal } from './components/RebaseSquashModal';
 import { TerminalPanel } from './components/TerminalPanel';
@@ -15,16 +16,19 @@ import { WorkspaceInspector } from './components/WorkspaceInspector';
 import { computeWorkspaceDiff } from './engine/diff';
 import type { CommitNode, ConflictEntry } from './engine/types';
 import { useGameState } from './hooks/useGameState';
+import { useI18n } from './i18n/I18nContext';
 
 type MobileTab = 'terminal' | 'graph' | 'workspace';
 type TabletTopView = 'graph' | 'workspace';
 
 export function App() {
-  const game = useGameState();
+  const { lang, tr } = useI18n();
+  const game = useGameState(lang);
 
   const [mobileTab, setMobileTab] = useState<MobileTab>('terminal');
   const [tabletTopView, setTabletTopView] = useState<TabletTopView>('graph');
   const [showLevelDrawer, setShowLevelDrawer] = useState(false);
+  const [showProgressModal, setShowProgressModal] = useState(false);
   const [showCheatsheet, setShowCheatsheet] = useState(false);
   const [prefillSignal, setPrefillSignal] = useState<{ cmd: string; seq: number } | null>(null);
   const [selectedCommit, setSelectedCommit] = useState<{
@@ -122,19 +126,17 @@ export function App() {
         onOpenLevelDrawer={() => setShowLevelDrawer(true)}
         onUndo={game.undo}
         onReset={game.resetLevel}
+        onOpenProgressModal={() => setShowProgressModal(true)}
         onOpenCheatsheet={() => setShowCheatsheet(true)}
       />
 
-      {/* ================================================================
-          TIER 1: iPhone / Compact Mobile (< 768px) — 3-Tab Focused Layout
-         ================================================================ */}
+      {/* TIER 1: iPhone / Compact Mobile (< 768px) */}
       <div className="flex min-h-0 flex-1 flex-col md:hidden">
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-2.5">
           {mobileTab === 'terminal' && (
             <>
               {missionNode(true)}
 
-              {/* Compact live visual jump banner so mobile learners see instant DAG feedback */}
               {game.lastEvent && (
                 <button
                   type="button"
@@ -149,7 +151,9 @@ export function App() {
                 >
                   <span className="truncate">{game.lastEvent.summary}</span>
                   <span className="shrink-0 font-semibold">
-                    {workspaceStatus.hasConflicts ? '去解决冲突 →' : '看提交树 →'}
+                    {workspaceStatus.hasConflicts
+                      ? tr('去解决冲突 →', 'Resolve →')
+                      : tr('看提交树 →', 'View DAG →')}
                   </span>
                 </button>
               )}
@@ -169,9 +173,8 @@ export function App() {
           )}
         </div>
 
-        {/* Sticky iPhone Bottom Tab Bar with safe-area support */}
         <nav
-          aria-label="移动视图切换"
+          aria-label={tr('移动视图切换', 'Mobile Navigation')}
           className="grid shrink-0 grid-cols-3 border-t border-slate-800/90 bg-slate-950/95 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur"
         >
           <button
@@ -184,7 +187,7 @@ export function App() {
             }`}
           >
             <Terminal className="h-4 w-4" />
-            <span>终端 & 任务</span>
+            <span>{tr('终端 & 任务', 'Terminal')}</span>
           </button>
 
           <button
@@ -197,7 +200,7 @@ export function App() {
             }`}
           >
             <GitBranch className="h-4 w-4" />
-            <span>提交树 DAG</span>
+            <span>{tr('提交树 DAG', 'DAG Graph')}</span>
           </button>
 
           <button
@@ -217,16 +220,13 @@ export function App() {
                 <span className="absolute -top-1 -right-2 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-slate-950" />
               ) : null}
             </div>
-            <span>三区 & 储藏</span>
+            <span>{tr('三区 & 储藏', 'Areas & Stash')}</span>
           </button>
         </nav>
       </div>
 
-      {/* ================================================================
-          TIER 2: iPad Portrait (768px – 1023px) — Top Visual + Bottom Split
-         ================================================================ */}
+      {/* TIER 2: iPad Portrait (768px – 1023px) */}
       <div className="hidden min-h-0 flex-1 flex-col gap-3 overflow-hidden p-3 md:flex lg:hidden">
-        {/* Top ~52%: Live SVG DAG or Three-Area Inspector toggle */}
         <div className="flex min-h-0 flex-[52] flex-col gap-2">
           <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="inline-flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
@@ -240,7 +240,7 @@ export function App() {
                 }`}
               >
                 <GitBranch className="h-3.5 w-3.5" />
-                <span>提交树 DAG</span>
+                <span>{tr('提交树 DAG', 'DAG Graph')}</span>
               </button>
               <button
                 type="button"
@@ -252,10 +252,10 @@ export function App() {
                 }`}
               >
                 <FolderGit2 className="h-3.5 w-3.5" />
-                <span>三区 & 储藏</span>
+                <span>{tr('三区 & 储藏', 'Areas & Stash')}</span>
                 {workspaceStatus.hasConflicts && (
                   <span className="rounded bg-rose-500 px-1.5 py-0.5 text-[9.5px] font-bold text-white">
-                    冲突!
+                    {tr('冲突!', 'Conflict!')}
                   </span>
                 )}
               </button>
@@ -271,7 +271,6 @@ export function App() {
           </div>
         </div>
 
-        {/* Bottom ~48%: MissionCard (left) + Terminal (right) simultaneously visible */}
         <div className="grid min-h-0 flex-[48] grid-cols-12 gap-3">
           <div className="touch-scroll col-span-5 flex min-h-0 flex-col overflow-y-auto">
             {missionNode(false)}
@@ -280,17 +279,13 @@ export function App() {
         </div>
       </div>
 
-      {/* ================================================================
-          TIER 3: iPad Landscape & Desktop (>= 1024px) — 12-Col IDE Split
-         ================================================================ */}
+      {/* TIER 3: iPad Landscape & Desktop (>= 1024px) */}
       <main className="hidden min-h-0 flex-1 grid-cols-12 gap-3 overflow-hidden p-3 lg:grid">
-        {/* Left Column: Mission Card + Simulated Terminal */}
         <div className="col-span-5 flex min-h-0 flex-col gap-3">
           {missionNode(false)}
           {terminalNode}
         </div>
 
-        {/* Right Column: Dual SVG DAG Visualizer + Three-Area Workspace Inspector */}
         <div className="col-span-7 flex min-h-0 flex-col gap-3">
           {graphNode}
           {workspaceNode}
@@ -304,7 +299,19 @@ export function App() {
           completedLevels={game.completedLevels}
           onSelectLevel={handleSelectLevel}
           onResetProgress={game.resetAllProgress}
+          onOpenProgressModal={() => setShowProgressModal(true)}
           onClose={() => setShowLevelDrawer(false)}
+        />
+      )}
+
+      {showProgressModal && (
+        <ProgressSyncModal
+          currentLevelId={game.currentLevelId}
+          completedLevels={game.completedLevels}
+          repoState={game.repoState}
+          commandHistory={game.commandHistory}
+          onImport={game.importProgress}
+          onClose={() => setShowProgressModal(false)}
         />
       )}
 

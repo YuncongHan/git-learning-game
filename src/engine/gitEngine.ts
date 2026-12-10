@@ -1,3 +1,4 @@
+import type { Language } from '../i18n/types';
 import { suggestGitSubcommand } from './autocomplete';
 import { parseCommandLine } from './commandParser';
 import {
@@ -51,11 +52,22 @@ function fail(state: GitRepoState, output: TerminalOutputLine[]): CommandResult 
   return { nextState: state, output, success: false, events: [] };
 }
 
-function requireInit(state: GitRepoState): CommandResult | null {
+function tx(lang: Language, zh: string, en: string): string {
+  return lang === 'en' ? en : zh;
+}
+
+function requireInit(state: GitRepoState, lang: Language): CommandResult | null {
   if (!state.initialized) {
     return fail(state, [
       { type: 'error', text: 'fatal: not a git repository (or any of the parent directories): .git' },
-      { type: 'hint', text: '提示：当前目录还没有初始化为 Git 仓库，请先执行 `git init`。' },
+      {
+        type: 'hint',
+        text: tx(
+          lang,
+          '提示：当前目录还没有初始化为 Git 仓库，请先执行 `git init`。',
+          'Hint: This folder is not a Git repository yet. Run `git init` first.',
+        ),
+      },
     ]);
   }
   return null;
@@ -73,18 +85,16 @@ function isValidBranchName(name: string): boolean {
   return /^[A-Za-z0-9._/-]+$/.test(name);
 }
 
-/**
- * Direct file edit helper invoked by the UI (Workspace Editor or Conflict Resolver Modal).
- */
 export function applyDirectFileEdit(
   state: GitRepoState,
   path: string,
   content: string,
   isConflictResolution = false,
+  lang: Language = 'zh',
 ): CommandResult {
   const trimmedPath = path.trim();
   if (!trimmedPath) {
-    return fail(state, [{ type: 'error', text: '文件名不能为空。' }]);
+    return fail(state, [{ type: 'error', text: tx(lang, '文件名不能为空。', 'Filename cannot be empty.') }]);
   }
 
   const nextWorkingDir: FileMap = { ...state.workingDir, [trimmedPath]: content };
@@ -101,47 +111,86 @@ export function applyDirectFileEdit(
     return ok(
       nextState,
       [
-        { type: 'success', text: `已更新冲突文件 "${trimmedPath}" 的内容。` },
+        {
+          type: 'success',
+          text: tx(
+            lang,
+            `已更新冲突文件 "${trimmedPath}" 的内容。`,
+            `Updated conflicted file "${trimmedPath}".`,
+          ),
+        },
         {
           type: 'hint',
-          text: `下一步：请执行 \`git add ${trimmedPath}\` 标记冲突已解决，然后执行 \`${nextAction}\` 完成操作。`,
+          text: tx(
+            lang,
+            `下一步：请执行 \`git add ${trimmedPath}\` 标记冲突已解决，然后执行 \`${nextAction}\` 完成操作。`,
+            `Next: run \`git add ${trimmedPath}\` to mark resolved, then \`${nextAction}\`.`,
+          ),
         },
       ],
-      [{ type: 'CONFLICT_RESOLVE', summary: `编辑解决了冲突文件 ${trimmedPath}` }],
+      [
+        {
+          type: 'CONFLICT_RESOLVE',
+          summary: tx(lang, `编辑解决了冲突文件 ${trimmedPath}`, `Resolved conflict in ${trimmedPath}`),
+        },
+      ],
     );
   }
 
   return ok(
     nextState,
-    [{ type: 'info', text: `已保存工作区文件 "${trimmedPath}"。` }],
-    [{ type: 'FILE_EDIT', summary: `修改了工作区文件 ${trimmedPath}` }],
+    [
+      {
+        type: 'info',
+        text: tx(lang, `已保存工作区文件 "${trimmedPath}"。`, `Saved working directory file "${trimmedPath}".`),
+      },
+    ],
+    [
+      {
+        type: 'FILE_EDIT',
+        summary: tx(lang, `修改了工作区文件 ${trimmedPath}`, `Edited file ${trimmedPath}`),
+      },
+    ],
   );
 }
 
-export function applyDirectFileDelete(state: GitRepoState, path: string): CommandResult {
+export function applyDirectFileDelete(
+  state: GitRepoState,
+  path: string,
+  lang: Language = 'zh',
+): CommandResult {
   if (!(path in state.workingDir)) {
-    return fail(state, [{ type: 'error', text: `文件 "${path}" 不存在。` }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, `文件 "${path}" 不存在。`, `File "${path}" does not exist.`) },
+    ]);
   }
   const nextWorkingDir = { ...state.workingDir };
   delete nextWorkingDir[path];
   return ok(
     { ...state, workingDir: nextWorkingDir },
-    [{ type: 'info', text: `已从工作区删除文件 "${path}"。` }],
-    [{ type: 'FILE_EDIT', summary: `删除了工作区文件 ${path}` }],
+    [
+      {
+        type: 'info',
+        text: tx(lang, `已从工作区删除文件 "${path}"。`, `Deleted "${path}" from working directory.`),
+      },
+    ],
+    [
+      {
+        type: 'FILE_EDIT',
+        summary: tx(lang, `删除了工作区文件 ${path}`, `Deleted file ${path}`),
+      },
+    ],
   );
 }
 
-/**
- * Execute an Interactive Rebase / Squash plan (invoked either by UI Modal or `git rebase --squash`).
- */
 export function executeInteractiveRebasePlan(
   state: GitRepoState,
   session: InteractiveRebaseSession,
   planEntries: RebasePlanEntry[],
+  lang: Language = 'zh',
 ): CommandResult {
   const kept = planEntries.filter((e) => e.action !== 'drop');
   if (kept.length === 0) {
-    // Dropped everything -> branch moves directly to ontoCommitId
     const ontoNode = state.commits[session.ontoCommitId];
     const nextBranches = { ...state.branches, [session.originalBranch]: session.ontoCommitId };
     const nextState: GitRepoState = {
@@ -160,18 +209,43 @@ export function executeInteractiveRebasePlan(
     };
     return ok(
       nextState,
-      [{ type: 'success', text: `变基完成：已丢弃所选提交，${session.originalBranch} 现指向 ${session.ontoCommitId}。` }],
-      [{ type: 'REBASE_SQUASH', summary: `变基清理分支 ${session.originalBranch}`, affectedCommitIds: [session.ontoCommitId] }],
+      [
+        {
+          type: 'success',
+          text: tx(
+            lang,
+            `变基完成：已丢弃所选提交，${session.originalBranch} 现指向 ${session.ontoCommitId}。`,
+            `Rebase finished: dropped selected commits; ${session.originalBranch} now points to ${session.ontoCommitId}.`,
+          ),
+        },
+      ],
+      [
+        {
+          type: 'REBASE_SQUASH',
+          summary: tx(
+            lang,
+            `变基清理分支 ${session.originalBranch}`,
+            `Cleaned branch ${session.originalBranch} via rebase`,
+          ),
+          affectedCommitIds: [session.ontoCommitId],
+        },
+      ],
     );
   }
 
   if (kept[0].action === 'squash' || kept[0].action === 'fixup') {
     return fail(state, [
-      { type: 'error', text: 'error: 第一个保留的提交不能设为 squash 或 fixup，必须为 pick！' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 第一个保留的提交不能设为 squash 或 fixup，必须为 pick！',
+          'error: The first kept commit must be `pick` (cannot be `squash` or `fixup`).',
+        ),
+      },
     ]);
   }
 
-  // Group into pick + subsequent squash/fixup buckets
   const groups: RebasePlanEntry[][] = [];
   for (const entry of kept) {
     if (entry.action === 'pick') {
@@ -208,7 +282,11 @@ export function executeInteractiveRebasePlan(
         return fail(state, [
           {
             type: 'error',
-            text: `变基压缩重放 ${orig.id} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，操作已中止。`,
+            text: tx(
+              lang,
+              `变基压缩重放 ${orig.id} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，操作已中止。`,
+              `Conflict in ${Object.keys(conflicts).join(', ')} while replaying ${orig.id}; interactive rebase aborted.`,
+            ),
           },
         ]);
       }
@@ -289,20 +367,30 @@ export function executeInteractiveRebasePlan(
     [
       {
         type: 'REBASE_SQUASH',
-        summary: `交互式变基压缩完成 -> ${createdIds.join(' -> ')}`,
+        summary: tx(
+          lang,
+          `交互式变基压缩完成 -> ${createdIds.join(' -> ')}`,
+          `Interactive rebase finished -> ${createdIds.join(' -> ')}`,
+        ),
         affectedCommitIds: createdIds,
       },
     ],
   );
 }
 
-/**
- * Main pure-functional entry point: executes a terminal command string against an immutable GitRepoState.
- */
-export function executeCommand(state: GitRepoState, rawInput: string): CommandResult {
+export function executeCommand(
+  state: GitRepoState,
+  rawInput: string,
+  lang: Language = 'zh',
+): CommandResult {
   const parsed = parseCommandLine(rawInput);
   if (parsed.error) {
-    return fail(state, [{ type: 'error', text: parsed.error }]);
+    return fail(state, [
+      {
+        type: 'error',
+        text: lang === 'en' ? `Syntax error: check quotes or redirection syntax.` : parsed.error,
+      },
+    ]);
   }
 
   const { tokens, redirect } = parsed;
@@ -322,34 +410,63 @@ export function executeCommand(state: GitRepoState, rawInput: string): CommandRe
     case 'reset':
       return { nextState: state, output: [], success: true, events: [], requestReset: true };
     case 'help':
-      return handleHelp(state);
+      return handleHelp(state, lang);
     case 'ls':
-      return handleLs(state);
+      return handleLs(state, lang);
     case 'cat':
       return handleCat(state, args);
     case 'touch':
-      return handleTouch(state, args);
+      return handleTouch(state, args, lang);
     case 'echo':
-      return handleEcho(state, args, redirect);
+      return handleEcho(state, args, redirect, lang);
     case 'edit':
-      return handleEdit(state, args);
+      return handleEdit(state, args, lang);
     case 'rm':
-      return handleRm(state, args);
+      return handleRm(state, args, lang);
     case 'resolve':
-      return handleResolve(state, args);
+      return handleResolve(state, args, lang);
     case 'gh':
-      return handleGhCommand(state, args);
+      return handleGhCommand(state, args, lang);
     case 'git':
-      return handleGitCommand(state, args);
+      return handleGitCommand(state, args, lang);
     default:
       return fail(state, [
         { type: 'error', text: `command not found: ${cmd}` },
-        { type: 'hint', text: '提示：输入 `help` 查看所有支持的 Git / gh 命令与工作区辅助命令。' },
+        {
+          type: 'hint',
+          text: tx(
+            lang,
+            '提示：输入 `help` 查看所有支持的 Git / gh 命令与工作区辅助命令。',
+            'Hint: Type `help` to list all supported Git, gh, and virtual workspace commands.',
+          ),
+        },
       ]);
   }
 }
 
-function handleHelp(state: GitRepoState): CommandResult {
+function handleHelp(state: GitRepoState, lang: Language): CommandResult {
+  if (lang === 'en') {
+    return ok(state, [
+      { type: 'info', text: '=== Core Git Commands (L1–L5) ===' },
+      { type: 'muted', text: '  git init / status / add <file|.> / commit -m "<msg>"' },
+      { type: 'muted', text: '  git log [--oneline] / diff [--staged]' },
+      { type: 'muted', text: '  git branch [name|-d] / switch [-c] <br> / checkout [-b] <ref>' },
+      { type: 'muted', text: '  git merge <br> [--abort] / rebase <br>' },
+      { type: 'muted', text: '  git remote add origin <url> / fetch / pull / push' },
+      { type: 'info', text: '=== Advanced History & GitHub PR Commands (L6–L12) ===' },
+      { type: 'muted', text: '  git cherry-pick <commit>               Copy a single commit onto HEAD' },
+      { type: 'muted', text: '  git reset --soft|--mixed|--hard <ref>  Move HEAD / index / working tree' },
+      { type: 'muted', text: '  git revert <commit>                    Safely undo a commit with a new one' },
+      { type: 'muted', text: '  git stash [push|pop|apply|list]        Temporarily stash dirty changes' },
+      { type: 'muted', text: '  git reflog                             Inspect HEAD log & rescue commits' },
+      { type: 'muted', text: '  git rebase -i <base>                   Open interactive squash editor' },
+      { type: 'muted', text: '  gh pr create / list / merge            Simulate GitHub Pull Requests' },
+      { type: 'info', text: '=== Virtual Workspace & Terminal Helpers ===' },
+      { type: 'muted', text: '  ls / cat / touch / echo ".." > file / edit / rm / resolve' },
+      { type: 'muted', text: '  hint / undo / reset / clear' },
+    ]);
+  }
+
   return ok(state, [
     { type: 'info', text: '=== 基础与分支命令 (L1–L5) ===' },
     { type: 'muted', text: '  git init / status / add <file|.> / commit -m "<msg>"' },
@@ -371,10 +488,10 @@ function handleHelp(state: GitRepoState): CommandResult {
   ]);
 }
 
-function handleLs(state: GitRepoState): CommandResult {
+function handleLs(state: GitRepoState, lang: Language): CommandResult {
   const files = Object.keys(state.workingDir).sort();
   if (files.length === 0) {
-    return ok(state, [{ type: 'muted', text: '(工作区为空)' }]);
+    return ok(state, [{ type: 'muted', text: tx(lang, '(工作区为空)', '(working directory is empty)') }]);
   }
   return ok(state, [{ type: 'info', text: files.join('   ') }]);
 }
@@ -398,7 +515,7 @@ function handleCat(state: GitRepoState, args: string[]): CommandResult {
   );
 }
 
-function handleTouch(state: GitRepoState, args: string[]): CommandResult {
+function handleTouch(state: GitRepoState, args: string[], lang: Language): CommandResult {
   if (args.length === 0) return fail(state, [{ type: 'error', text: 'usage: touch <filename>' }]);
   const nextWorking = { ...state.workingDir };
   for (const file of args) {
@@ -408,15 +525,21 @@ function handleTouch(state: GitRepoState, args: string[]): CommandResult {
   }
   return ok(
     { ...state, workingDir: nextWorking },
-    [{ type: 'success', text: `已在工作区创建/更新文件：${args.join(', ')}` }],
-    [{ type: 'FILE_EDIT', summary: `创建了文件 ${args.join(', ')}` }],
+    [
+      {
+        type: 'success',
+        text: tx(lang, `已在工作区创建/更新文件：${args.join(', ')}`, `Created/touched: ${args.join(', ')}`),
+      },
+    ],
+    [{ type: 'FILE_EDIT', summary: tx(lang, `创建了文件 ${args.join(', ')}`, `Created ${args.join(', ')}`) }],
   );
 }
 
 function handleEcho(
   state: GitRepoState,
   args: string[],
-  redirect?: { mode: 'overwrite' | 'append'; target: string },
+  redirect: { mode: 'overwrite' | 'append'; target: string } | undefined,
+  lang: Language,
 ): CommandResult {
   const text = args.join(' ');
   if (!redirect) {
@@ -433,47 +556,65 @@ function handleEcho(
     [
       {
         type: 'success',
-        text: `已${redirect.mode === 'append' ? '追加' : '写入'}内容到 "${redirect.target}"`,
+        text: tx(
+          lang,
+          `已${redirect.mode === 'append' ? '追加' : '写入'}内容到 "${redirect.target}"`,
+          `${redirect.mode === 'append' ? 'Appended' : 'Wrote'} content to "${redirect.target}"`,
+        ),
       },
     ],
-    [{ type: 'FILE_EDIT', summary: `写入文件 ${redirect.target}` }],
+    [{ type: 'FILE_EDIT', summary: tx(lang, `写入文件 ${redirect.target}`, `Updated ${redirect.target}`) }],
   );
 }
 
-function handleEdit(state: GitRepoState, args: string[]): CommandResult {
+function handleEdit(state: GitRepoState, args: string[], lang: Language): CommandResult {
   const [file, ...rest] = args;
   if (!file || rest.length === 0) {
     return fail(state, [
       { type: 'error', text: 'usage: edit <filename> "<content>"' },
-      { type: 'hint', text: '示例：edit app.js "console.log(\'hello\')"' },
+      { type: 'hint', text: tx(lang, '示例：edit app.js "console.log(\'hello\')"', 'Example: edit app.js "console.log(\'hello\')"') },
     ]);
   }
-  return applyDirectFileEdit(state, file, rest.join(' '), false);
+  return applyDirectFileEdit(state, file, rest.join(' '), false, lang);
 }
 
-function handleRm(state: GitRepoState, args: string[]): CommandResult {
+function handleRm(state: GitRepoState, args: string[], lang: Language): CommandResult {
   const file = args[0];
   if (!file) return fail(state, [{ type: 'error', text: 'usage: rm <filename>' }]);
-  return applyDirectFileDelete(state, file);
+  return applyDirectFileDelete(state, file, lang);
 }
 
-function handleResolve(state: GitRepoState, args: string[]): CommandResult {
+function handleResolve(state: GitRepoState, args: string[], lang: Language): CommandResult {
   const conflicts = getActiveConflicts(state);
   if (Object.keys(conflicts).length === 0) {
-    return fail(state, [{ type: 'error', text: '当前没有任何冲突需要解决。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, '当前没有任何冲突需要解决。', 'There are no active conflicts to resolve.') },
+    ]);
   }
 
   const [file, strategy] = args;
   if (!file || !strategy) {
     return fail(state, [
       { type: 'error', text: 'usage: resolve <file> --ours | --theirs | --both' },
-      { type: 'hint', text: `当前冲突文件：${Object.keys(conflicts).join(', ')}` },
+      {
+        type: 'hint',
+        text: tx(
+          lang,
+          `当前冲突文件：${Object.keys(conflicts).join(', ')}`,
+          `Conflicted files: ${Object.keys(conflicts).join(', ')}`,
+        ),
+      },
     ]);
   }
 
   const conflict = conflicts[file];
   if (!conflict) {
-    return fail(state, [{ type: 'error', text: `文件 "${file}" 当前不在冲突列表中。` }]);
+    return fail(state, [
+      {
+        type: 'error',
+        text: tx(lang, `文件 "${file}" 当前不在冲突列表中。`, `File "${file}" is not currently conflicted.`),
+      },
+    ]);
   }
 
   let resolvedText: string;
@@ -485,18 +626,32 @@ function handleResolve(state: GitRepoState, args: string[]): CommandResult {
     resolvedText = `${conflict.oursContent}\n${conflict.theirsContent}`;
   } else {
     return fail(state, [
-      { type: 'error', text: `未知策略 "${strategy}"，请使用 --ours、--theirs 或 --both。` },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          `未知策略 "${strategy}"，请使用 --ours、--theirs 或 --both。`,
+          `Unknown strategy "${strategy}". Use --ours, --theirs, or --both.`,
+        ),
+      },
     ]);
   }
 
-  return applyDirectFileEdit(state, file, resolvedText, true);
+  return applyDirectFileEdit(state, file, resolvedText, true, lang);
 }
 
-function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
+function handleGhCommand(state: GitRepoState, args: string[], lang: Language): CommandResult {
   if (args.length === 0 || args[0] !== 'pr') {
     return fail(state, [
       { type: 'info', text: 'usage: gh pr <list | create | merge> [options]' },
-      { type: 'hint', text: '示例：gh pr create --title "feat: search"  或  gh pr merge 1 --squash' },
+      {
+        type: 'hint',
+        text: tx(
+          lang,
+          '示例：gh pr create --title "feat: search"  或  gh pr merge 1 --squash',
+          'Example: gh pr create --title "feat: search"  or  gh pr merge 1 --squash',
+        ),
+      },
     ]);
   }
 
@@ -508,7 +663,12 @@ function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
       nextState: state,
       success: true,
       events: [],
-      output: [{ type: 'info', text: '正在打开模拟 GitHub Pull Requests 面板...' }],
+      output: [
+        {
+          type: 'info',
+          text: tx(lang, '正在打开模拟 GitHub Pull Requests 面板...', 'Opening simulated GitHub Pull Requests modal...'),
+        },
+      ],
       openPullRequestModal: true,
     };
   }
@@ -516,7 +676,9 @@ function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
   if (sub === 'list') {
     const prs = state.remoteRepo?.pullRequests ?? [];
     if (prs.length === 0) {
-      return ok(state, [{ type: 'muted', text: 'GitHub 远程仓库暂无 Pull Request。' }]);
+      return ok(state, [
+        { type: 'muted', text: tx(lang, 'GitHub 远程仓库暂无 Pull Request。', 'No Pull Requests found on remote GitHub.') },
+      ]);
     }
     return ok(
       state,
@@ -544,11 +706,11 @@ function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
     if (!title) {
       title = `feat: merge ${headBranch} into ${baseBranch}`;
     }
-    return createPullRequest(state, {
-      sourceBranch: headBranch,
-      targetBranch: baseBranch,
-      title,
-    });
+    return createPullRequest(
+      state,
+      { sourceBranch: headBranch, targetBranch: baseBranch, title },
+      lang,
+    );
   }
 
   if (sub === 'merge') {
@@ -564,27 +726,38 @@ function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
       const openPr = (state.remoteRepo?.pullRequests ?? []).find((p) => p.status === 'open');
       if (!openPr) {
         return fail(state, [
-          { type: 'error', text: '没有找到可合并的 Open Pull Request，请先 `gh pr create`。' },
+          {
+            type: 'error',
+            text: tx(
+              lang,
+              '没有找到可合并的 Open Pull Request，请先 `gh pr create`。',
+              'No open Pull Request found. Create one first with `gh pr create`.',
+            ),
+          },
         ]);
       }
       prId = openPr.id;
     }
-    return mergePullRequest(state, prId, strategy);
+    return mergePullRequest(state, prId, strategy, undefined, lang);
   }
 
   return fail(state, [
     { type: 'error', text: `unknown gh pr subcommand: ${sub}` },
-    { type: 'hint', text: '支持：gh pr list | gh pr create | gh pr merge <id> --merge|--squash|--rebase' },
+    { type: 'hint', text: 'Usage: gh pr list | gh pr create | gh pr merge <id> --merge|--squash|--rebase' },
   ]);
 }
 
-function handleGitCommand(state: GitRepoState, args: string[]): CommandResult {
+function handleGitCommand(state: GitRepoState, args: string[], lang: Language): CommandResult {
   if (args.length === 0) {
     return fail(state, [
       { type: 'info', text: 'usage: git <command> [<args>]' },
       {
         type: 'hint',
-        text: '常用子命令：init, status, add, commit, branch, switch, merge, rebase, cherry-pick, reset, revert, stash, reflog, remote, pull, push',
+        text: tx(
+          lang,
+          '常用子命令：init, status, add, commit, branch, switch, merge, rebase, cherry-pick, reset, revert, stash, reflog, remote, pull, push',
+          'Common commands: init, status, add, commit, branch, switch, merge, rebase, cherry-pick, reset, revert, stash, reflog, remote, pull, push',
+        ),
       },
     ]);
   }
@@ -592,41 +765,41 @@ function handleGitCommand(state: GitRepoState, args: string[]): CommandResult {
   const [sub, ...rest] = args;
   switch (sub) {
     case 'init':
-      return handleGitInit(state, rest);
+      return handleGitInit(state, rest, lang);
     case 'status':
-      return handleGitStatus(state);
+      return handleGitStatus(state, lang);
     case 'add':
-      return handleGitAdd(state, rest);
+      return handleGitAdd(state, rest, lang);
     case 'commit':
-      return handleGitCommit(state, rest);
+      return handleGitCommit(state, rest, lang);
     case 'log':
-      return handleGitLog(state, rest);
+      return handleGitLog(state, rest, lang);
     case 'diff':
-      return handleGitDiff(state, rest);
+      return handleGitDiff(state, rest, lang);
     case 'branch':
-      return handleGitBranch(state, rest);
+      return handleGitBranch(state, rest, lang);
     case 'switch':
-      return handleGitSwitch(state, rest);
+      return handleGitSwitch(state, rest, lang);
     case 'checkout':
-      return handleGitCheckout(state, rest);
+      return handleGitCheckout(state, rest, lang);
     case 'merge':
-      return handleGitMerge(state, rest);
+      return handleGitMerge(state, rest, lang);
     case 'rebase':
-      return handleGitRebase(state, rest);
+      return handleGitRebase(state, rest, lang);
     case 'cherry-pick':
-      return handleGitCherryPick(state, rest);
+      return handleGitCherryPick(state, rest, lang);
     case 'reset':
-      return handleGitReset(state, rest);
+      return handleGitReset(state, rest, lang);
     case 'revert':
-      return handleGitRevert(state, rest);
+      return handleGitRevert(state, rest, lang);
     case 'stash':
-      return handleGitStash(state, rest);
+      return handleGitStash(state, rest, lang);
     case 'reflog':
-      return handleGitReflog(state, rest);
+      return handleGitReflog(state, rest, lang);
     case 'remote':
-      return handleRemoteCommand(state, rest);
+      return handleRemoteCommand(state, rest, lang);
     case 'fetch': {
-      const res = performFetch(state, rest[0]);
+      const res = performFetch(state, rest[0], lang);
       return {
         nextState: res.nextState,
         output: res.output,
@@ -635,23 +808,26 @@ function handleGitCommand(state: GitRepoState, args: string[]): CommandResult {
       };
     }
     case 'push':
-      return handlePushCommand(state, rest);
+      return handlePushCommand(state, rest, lang);
     case 'pull':
-      return handleGitPull(state, rest);
+      return handleGitPull(state, rest, lang);
     default: {
       const suggestion = suggestGitSubcommand(sub);
       const output: TerminalOutputLine[] = [
         { type: 'error', text: `git: '${sub}' is not a git command. See 'help'.` },
       ];
       if (suggestion) {
-        output.push({ type: 'hint', text: `你是不是想输入 \`git ${suggestion}\`？` });
+        output.push({
+          type: 'hint',
+          text: tx(lang, `你是不是想输入 \`git ${suggestion}\`？`, `Did you mean \`git ${suggestion}\`?`),
+        });
       }
       return fail(state, output);
     }
   }
 }
 
-function handleGitInit(state: GitRepoState, args: string[]): CommandResult {
+function handleGitInit(state: GitRepoState, args: string[], lang: Language): CommandResult {
   let defaultBranch = 'main';
   const bIdx = args.indexOf('-b');
   if (bIdx !== -1 && args[bIdx + 1]) {
@@ -685,15 +861,28 @@ function handleGitInit(state: GitRepoState, args: string[]): CommandResult {
       { type: 'success', text: `Initialized empty Git repository in ~/project/.git/` },
       {
         type: 'muted',
-        text: `默认分支已设为 '${defaultBranch}'（HEAD -> ${defaultBranch}，尚未产生首次提交）。`,
+        text: tx(
+          lang,
+          `默认分支已设为 '${defaultBranch}'（HEAD -> ${defaultBranch}，尚未产生首次提交）。`,
+          `Default branch set to '${defaultBranch}' (HEAD -> ${defaultBranch}, unborn).`,
+        ),
       },
     ],
-    [{ type: 'INIT', summary: `初始化了本地 Git 仓库 (默认分支 ${defaultBranch})` }],
+    [
+      {
+        type: 'INIT',
+        summary: tx(
+          lang,
+          `初始化了本地 Git 仓库 (默认分支 ${defaultBranch})`,
+          `Initialized local Git repo (branch ${defaultBranch})`,
+        ),
+      },
+    ],
   );
 }
 
-function handleGitStatus(state: GitRepoState): CommandResult {
-  const err = requireInit(state);
+function handleGitStatus(state: GitRepoState, lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   const output: TerminalOutputLine[] = [];
@@ -734,7 +923,14 @@ function handleGitStatus(state: GitRepoState): CommandResult {
 
   const stashCount = state.stashes?.length ?? 0;
   if (stashCount > 0) {
-    output.push({ type: 'muted', text: `Stashed entries: ${stashCount} (可用 \`git stash list\` 查看)` });
+    output.push({
+      type: 'muted',
+      text: tx(
+        lang,
+        `Stashed entries: ${stashCount} (可用 \`git stash list\` 查看)`,
+        `Stashed entries: ${stashCount} (use \`git stash list\` to inspect)`,
+      ),
+    });
   }
 
   if (state.mergeState) {
@@ -744,48 +940,46 @@ function handleGitStatus(state: GitRepoState): CommandResult {
     });
     output.push({
       type: 'hint',
-      text: '  (解决冲突后运行 `git add <file>` 并 `git commit`，或运行 `git merge --abort` 中止合并)',
+      text: tx(
+        lang,
+        '  (解决冲突后运行 `git add <file>` 并 `git commit`，或运行 `git merge --abort` 中止合并)',
+        '  (fix conflicts and run `git add <file>` then `git commit`, or `git merge --abort`)',
+      ),
     });
   } else if (state.rebaseState) {
     output.push({
       type: 'warning',
       text: `rebase in progress; onto ${state.rebaseState.ontoCommitId}`,
     });
-    output.push({
-      type: 'hint',
-      text: '  (解决冲突后运行 `git add <file>` 并 `git rebase --continue`，或 `git rebase --abort`)',
-    });
   } else if (state.cherryPickState) {
     output.push({
       type: 'warning',
       text: `cherry-pick in progress (${state.cherryPickState.sourceCommitId})`,
-    });
-    output.push({
-      type: 'hint',
-      text: '  (解决冲突后运行 `git add <file>` 并 `git cherry-pick --continue`，或 `--abort`)',
     });
   } else if (state.revertState) {
     output.push({
       type: 'warning',
       text: `revert in progress (${state.revertState.targetCommitId})`,
     });
-    output.push({
-      type: 'hint',
-      text: '  (解决冲突后运行 `git add <file>` 并 `git revert --continue`，或 `--abort`)',
-    });
   }
 
   const diff = computeWorkspaceDiff(state);
 
   if (diff.conflictedFiles.length > 0) {
-    output.push({ type: 'error', text: 'Unmerged paths (冲突文件):' });
+    output.push({
+      type: 'error',
+      text: tx(lang, 'Unmerged paths (冲突文件):', 'Unmerged paths:'),
+    });
     for (const file of diff.conflictedFiles) {
       output.push({ type: 'error', text: `\tboth modified:   ${file}` });
     }
   }
 
   if (diff.stagedChanges.length > 0) {
-    output.push({ type: 'success', text: 'Changes to be committed (暂存区待提交):' });
+    output.push({
+      type: 'success',
+      text: tx(lang, 'Changes to be committed (暂存区待提交):', 'Changes to be committed:'),
+    });
     for (const item of diff.stagedChanges) {
       const label = item.status === 'added' ? 'new file' : item.status;
       output.push({ type: 'diff-add', text: `\t${label.padEnd(10)} ${item.path}` });
@@ -793,14 +987,20 @@ function handleGitStatus(state: GitRepoState): CommandResult {
   }
 
   if (diff.unstagedChanges.length > 0) {
-    output.push({ type: 'warning', text: 'Changes not staged for commit (工作区已修改未暂存):' });
+    output.push({
+      type: 'warning',
+      text: tx(lang, 'Changes not staged for commit (工作区已修改未暂存):', 'Changes not staged for commit:'),
+    });
     for (const item of diff.unstagedChanges) {
       output.push({ type: 'diff-del', text: `\t${item.status.padEnd(10)} ${item.path}` });
     }
   }
 
   if (diff.untrackedFiles.length > 0) {
-    output.push({ type: 'warning', text: 'Untracked files (未跟踪文件):' });
+    output.push({
+      type: 'warning',
+      text: tx(lang, 'Untracked files (未跟踪文件):', 'Untracked files:'),
+    });
     for (const file of diff.untrackedFiles) {
       output.push({ type: 'diff-del', text: `\t${file}` });
     }
@@ -813,14 +1013,14 @@ function handleGitStatus(state: GitRepoState): CommandResult {
   return ok(state, output);
 }
 
-function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitAdd(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
     return fail(state, [
       { type: 'error', text: 'Nothing specified, nothing added.' },
-      { type: 'hint', text: '示例：git add .  或  git add README.md' },
+      { type: 'hint', text: tx(lang, '示例：git add .  或  git add README.md', 'Example: git add .  or  git add README.md') },
     ]);
   }
 
@@ -869,11 +1069,19 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
         return fail(state, [
           {
             type: 'error',
-            text: `error: 文件 "${path}" 中仍残留冲突标记 (<<<<<<< / ======= / >>>>>>>)，无法标记为已解决。`,
+            text: tx(
+              lang,
+              `error: 文件 "${path}" 中仍残留冲突标记 (<<<<<<< / ======= / >>>>>>>)，无法标记为已解决。`,
+              `error: File "${path}" still contains conflict markers (<<<<<<< / ======= / >>>>>>>).`,
+            ),
           },
           {
             type: 'hint',
-            text: `请先点击工作区中的 "${path}" 打开冲突解决面板，或执行 \`resolve ${path} --ours|--theirs|--both\`。`,
+            text: tx(
+              lang,
+              `请先点击工作区中的 "${path}" 打开冲突解决面板，或执行 \`resolve ${path} --ours|--theirs|--both\`。`,
+              `Click "${path}" in Working Dir to resolve visually, or run \`resolve ${path} --ours|--theirs|--both\`.`,
+            ),
           },
         ]);
       }
@@ -920,66 +1128,123 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
   if (resolvedList.length > 0) {
     output.push({
       type: 'success',
-      text: `已将冲突文件标记为已解决并暂存：${resolvedList.join(', ')}`,
+      text: tx(
+        lang,
+        `已将冲突文件标记为已解决并暂存：${resolvedList.join(', ')}`,
+        `Marked conflict resolved and staged: ${resolvedList.join(', ')}`,
+      ),
     });
     if (!hasUnresolvedConflicts(nextState)) {
       if (nextState.mergeState) {
         output.push({
           type: 'hint',
-          text: '所有冲突已解决！现在请执行 `git commit -m "resolve conflict"` 完成合并提交。',
+          text: tx(
+            lang,
+            '所有冲突已解决！现在请执行 `git commit -m "resolve conflict"` 完成合并提交。',
+            'All conflicts resolved! Run `git commit -m "resolve conflict"` to complete the merge.',
+          ),
         });
       } else if (nextState.rebaseState) {
         output.push({
           type: 'hint',
-          text: '所有冲突已解决！现在请执行 `git rebase --continue` 继续变基。',
+          text: tx(
+            lang,
+            '所有冲突已解决！现在请执行 `git rebase --continue` 继续变基。',
+            'All conflicts resolved! Run `git rebase --continue` to proceed.',
+          ),
         });
       } else if (nextState.cherryPickState) {
         output.push({
           type: 'hint',
-          text: '所有冲突已解决！现在请执行 `git cherry-pick --continue` 完成摘取。',
+          text: tx(
+            lang,
+            '所有冲突已解决！现在请执行 `git cherry-pick --continue` 完成摘取。',
+            'All conflicts resolved! Run `git cherry-pick --continue`.',
+          ),
         });
       } else if (nextState.revertState) {
         output.push({
           type: 'hint',
-          text: '所有冲突已解决！现在请执行 `git revert --continue` 完成撤销提交。',
+          text: tx(
+            lang,
+            '所有冲突已解决！现在请执行 `git revert --continue` 完成撤销提交。',
+            'All conflicts resolved! Run `git revert --continue`.',
+          ),
         });
       }
     }
   } else if (stagedList.length > 0) {
     output.push({
       type: 'success',
-      text: `已暂存至暂存区 (Staging Area)：${stagedList.join(', ')}`,
+      text: tx(
+        lang,
+        `已暂存至暂存区 (Staging Area)：${stagedList.join(', ')}`,
+        `Staged to Index (Staging Area): ${stagedList.join(', ')}`,
+      ),
     });
   } else {
-    output.push({ type: 'muted', text: '没有检测到需要新暂存的改动。' });
+    output.push({
+      type: 'muted',
+      text: tx(lang, '没有检测到需要新暂存的改动。', 'No new changes detected to stage.'),
+    });
   }
 
   return ok(
     nextState,
     output,
     stagedList.length > 0 || resolvedList.length > 0
-      ? [{ type: 'ADD', summary: `暂存了 ${stagedList.length || resolvedList.length} 个文件` }]
+      ? [
+          {
+            type: 'ADD',
+            summary: tx(
+              lang,
+              `暂存了 ${stagedList.length || resolvedList.length} 个文件`,
+              `Staged ${stagedList.length || resolvedList.length} file(s)`,
+            ),
+          },
+        ]
       : [],
   );
 }
 
-function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitCommit(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (state.rebaseState) {
     return fail(state, [
-      { type: 'error', text: '当前正处于 rebase 过程中，解决冲突并 `git add` 后请运行 `git rebase --continue`。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          '当前正处于 rebase 过程中，解决冲突并 `git add` 后请运行 `git rebase --continue`。',
+          'Rebase in progress. Resolve conflicts, `git add`, then run `git rebase --continue`.',
+        ),
+      },
     ]);
   }
   if (state.cherryPickState) {
     return fail(state, [
-      { type: 'error', text: '当前正处于 cherry-pick 过程中，请运行 `git cherry-pick --continue`。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          '当前正处于 cherry-pick 过程中，请运行 `git cherry-pick --continue`。',
+          'Cherry-pick in progress. Run `git cherry-pick --continue`.',
+        ),
+      },
     ]);
   }
   if (state.revertState) {
     return fail(state, [
-      { type: 'error', text: '当前正处于 revert 过程中，请运行 `git revert --continue`。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          '当前正处于 revert 过程中，请运行 `git revert --continue`。',
+          'Revert in progress. Run `git revert --continue`.',
+        ),
+      },
     ]);
   }
 
@@ -989,8 +1254,15 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
       .map((c) => c.path);
     return fail(state, [
       { type: 'error', text: 'error: Committing is not possible because you have unmerged files.' },
-      { type: 'error', text: `未解决的冲突文件：${remaining.join(', ')}` },
-      { type: 'hint', text: '请先解决冲突并运行 `git add <file>`，然后再 `git commit`。' },
+      { type: 'error', text: tx(lang, `未解决的冲突文件：${remaining.join(', ')}`, `Unresolved: ${remaining.join(', ')}`) },
+      {
+        type: 'hint',
+        text: tx(
+          lang,
+          '请先解决冲突并运行 `git add <file>`，然后再 `git commit`。',
+          'Resolve conflicts and run `git add <file>` before committing.',
+        ),
+      },
     ]);
   }
 
@@ -1013,7 +1285,7 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
     } else {
       return fail(state, [
         { type: 'error', text: `error: unrecognized argument '${arg}'` },
-        { type: 'hint', text: '示例：git commit -m "你的提交信息"' },
+        { type: 'hint', text: tx(lang, '示例：git commit -m "你的提交信息"', 'Example: git commit -m "your message"') },
       ]);
     }
   }
@@ -1077,17 +1349,27 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
         },
         {
           type: 'muted',
-          text: `已创建双父节点合并提交 ${newId} (parents: ${parentIds.join(', ')})。`,
+          text: tx(
+            lang,
+            `已创建双父节点合并提交 ${newId} (parents: ${parentIds.join(', ')})。`,
+            `Created 2-parent merge commit ${newId} (parents: ${parentIds.join(', ')}).`,
+          ),
         },
       ],
-      [{ type: 'MERGE_COMMIT', summary: `完成合并提交 ${newId}: ${finalMsg}`, affectedCommitIds: [newId] }],
+      [
+        {
+          type: 'MERGE_COMMIT',
+          summary: tx(lang, `完成合并提交 ${newId}: ${finalMsg}`, `Completed merge commit ${newId}`),
+          affectedCommitIds: [newId],
+        },
+      ],
     );
   }
 
   if (!message || !message.trim()) {
     return fail(state, [
-      { type: 'error', text: 'error: 请使用 -m 参数填写提交信息。' },
-      { type: 'hint', text: '示例：git commit -m "feat: init project"' },
+      { type: 'error', text: tx(lang, 'error: 请使用 -m 参数填写提交信息。', 'error: Please supply a commit message with -m.') },
+      { type: 'hint', text: 'Example: git commit -m "feat: init project"' },
     ]);
   }
 
@@ -1098,12 +1380,23 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
   if (!hasStagedDiff) {
     const diff = computeWorkspaceDiff({ ...state, stagingArea: workingStaging });
     const output: TerminalOutputLine[] = [
-      { type: 'warning', text: 'nothing to commit (暂存区中没有任何新改动)' },
+      {
+        type: 'warning',
+        text: tx(
+          lang,
+          'nothing to commit (暂存区中没有任何新改动)',
+          'nothing to commit (no staged changes in Index)',
+        ),
+      },
     ];
     if (diff.unstagedChanges.length > 0 || diff.untrackedFiles.length > 0) {
       output.push({
         type: 'hint',
-        text: '提示：工作区有未暂存的修改或未跟踪文件，请先运行 `git add .` 将它们放入暂存区！',
+        text: tx(
+          lang,
+          '提示：工作区有未暂存的修改或未跟踪文件，请先运行 `git add .` 将它们放入暂存区！',
+          'Hint: You have unstaged or untracked files—run `git add .` first!',
+        ),
       });
     }
     return fail(state, output);
@@ -1151,15 +1444,25 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
       },
       {
         type: 'muted',
-        text: `快照已保存 (${Object.keys(workingStaging).length} 个文件)`,
+        text: tx(
+          lang,
+          `快照已保存 (${Object.keys(workingStaging).length} 个文件)`,
+          `Snapshot recorded (${Object.keys(workingStaging).length} file(s))`,
+        ),
       },
     ],
-    [{ type: 'COMMIT', summary: `创建提交 ${newId}: ${newCommit.message}`, affectedCommitIds: [newId] }],
+    [
+      {
+        type: 'COMMIT',
+        summary: tx(lang, `创建提交 ${newId}: ${newCommit.message}`, `Committed ${newId}: ${newCommit.message}`),
+        affectedCommitIds: [newId],
+      },
+    ],
   );
 }
 
-function handleGitLog(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitLog(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   const oneline = args.includes('--oneline');
@@ -1231,8 +1534,8 @@ function handleGitLog(state: GitRepoState, args: string[]): CommandResult {
   return ok(state, output);
 }
 
-function handleGitDiff(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitDiff(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   const staged = args.includes('--staged') || args.includes('--cached');
@@ -1240,7 +1543,9 @@ function handleGitDiff(state: GitRepoState, args: string[]): CommandResult {
     const lines = formatTreeDiff(getHeadTree(state), state.stagingArea);
     return ok(
       state,
-      lines.length > 0 ? lines : [{ type: 'muted', text: '(暂存区与当前 HEAD 没有差异)' }],
+      lines.length > 0
+        ? lines
+        : [{ type: 'muted', text: tx(lang, '(暂存区与当前 HEAD 没有差异)', '(no staged diff against HEAD)') }],
     );
   }
 
@@ -1253,12 +1558,14 @@ function handleGitDiff(state: GitRepoState, args: string[]): CommandResult {
   const lines = formatTreeDiff(state.stagingArea, trackedWorking);
   return ok(
     state,
-    lines.length > 0 ? lines : [{ type: 'muted', text: '(工作区已跟踪文件与暂存区没有差异)' }],
+    lines.length > 0
+      ? lines
+      : [{ type: 'muted', text: tx(lang, '(工作区已跟踪文件与暂存区没有差异)', '(no unstaged diff)') }],
   );
 }
 
-function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitBranch(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0 || args[0] === '-a' || args[0] === '--all' || args[0] === '-v') {
@@ -1301,7 +1608,7 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
     if (getCurrentBranchName(state) === target) {
       return fail(state, [
         { type: 'error', text: `error: Cannot delete branch '${target}' checked out at HEAD.` },
-        { type: 'hint', text: '请先切换到其他分支后再删除该分支。' },
+        { type: 'hint', text: tx(lang, '请先切换到其他分支后再删除该分支。', 'Switch to another branch first before deleting it.') },
       ]);
     }
     const targetTip = state.branches[target];
@@ -1309,7 +1616,14 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
     if (!force && targetTip && headId && !isAncestor(state.commits, targetTip, headId)) {
       return fail(state, [
         { type: 'error', text: `error: The branch '${target}' is not fully merged.` },
-        { type: 'hint', text: `如果确认强制删除，请运行 \`git branch -D ${target}\`。` },
+        {
+          type: 'hint',
+          text: tx(
+            lang,
+            `如果确认强制删除，请运行 \`git branch -D ${target}\`。`,
+            `If you are sure, run \`git branch -D ${target}\` to force delete.`,
+          ),
+        },
       ]);
     }
 
@@ -1318,7 +1632,7 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
     return ok(
       { ...state, branches: nextBranches },
       [{ type: 'info', text: `Deleted branch ${target} (was ${targetTip ?? 'unborn'}).` }],
-      [{ type: 'BRANCH_DELETE', summary: `删除分支 ${target}` }],
+      [{ type: 'BRANCH_DELETE', summary: tx(lang, `删除分支 ${target}`, `Deleted branch ${target}`) }],
     );
   }
 
@@ -1333,8 +1647,8 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
   const headId = resolveHeadCommitId(state);
   if (!headId) {
     return fail(state, [
-      { type: 'error', text: 'fatal: not a valid object name: HEAD (当前仓库还没有任何提交)' },
-      { type: 'hint', text: '请先完成至少一次 `git commit` 再创建新分支。' },
+      { type: 'error', text: 'fatal: not a valid object name: HEAD' },
+      { type: 'hint', text: tx(lang, '请先完成至少一次 `git commit` 再创建新分支。', 'Create at least one commit before branching.') },
     ]);
   }
 
@@ -1346,10 +1660,30 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
   return ok(
     nextState,
     [
-      { type: 'success', text: `已创建新分支 '${newBranch}'（指向 ${headId}）。` },
-      { type: 'muted', text: `提示：HEAD 仍在原分支，如需切换请执行 \`git switch ${newBranch}\`。` },
+      {
+        type: 'success',
+        text: tx(
+          lang,
+          `已创建新分支 '${newBranch}'（指向 ${headId}）。`,
+          `Created branch '${newBranch}' at ${headId}.`,
+        ),
+      },
+      {
+        type: 'muted',
+        text: tx(
+          lang,
+          `提示：HEAD 仍在原分支，如需切换请执行 \`git switch ${newBranch}\`。`,
+          `Tip: HEAD did not move. Run \`git switch ${newBranch}\` to switch to it.`,
+        ),
+      },
     ],
-    [{ type: 'BRANCH_CREATE', summary: `创建分支 ${newBranch} -> ${headId}`, affectedCommitIds: [headId] }],
+    [
+      {
+        type: 'BRANCH_CREATE',
+        summary: tx(lang, `创建分支 ${newBranch} -> ${headId}`, `Created branch ${newBranch} at ${headId}`),
+        affectedCommitIds: [headId],
+      },
+    ],
   );
 }
 
@@ -1371,10 +1705,21 @@ function checkoutCommitFiles(state: GitRepoState, targetCommitId: CommitId | nul
   };
 }
 
-function checkDirtyBeforeSwitch(state: GitRepoState, targetCommitId: CommitId | null): CommandResult | null {
+function checkDirtyBeforeSwitch(
+  state: GitRepoState,
+  targetCommitId: CommitId | null,
+  lang: Language,
+): CommandResult | null {
   if (hasActiveMultiStepOp(state)) {
     return fail(state, [
-      { type: 'error', text: 'error: 当前存在未完成的合并/变基/摘取操作，无法切换分支。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 当前存在未完成的合并/变基/摘取操作，无法切换分支。',
+          'error: Cannot switch branches while a merge/rebase/cherry-pick is in progress.',
+        ),
+      },
     ]);
   }
 
@@ -1390,15 +1735,19 @@ function checkDirtyBeforeSwitch(state: GitRepoState, targetCommitId: CommitId | 
       },
       {
         type: 'hint',
-        text: '提示：你可以先 `git commit` 提交改动，或用 `git stash` 暂存工作区现场后再切换分支！',
+        text: tx(
+          lang,
+          '提示：你可以先 `git commit` 提交改动，或用 `git stash` 暂存工作区现场后再切换分支！',
+          'Hint: Commit your changes or run `git stash` before switching branches!',
+        ),
       },
     ]);
   }
   return null;
 }
 
-function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitSwitch(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -1419,7 +1768,9 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
     }
     const headId = resolveHeadCommitId(state);
     if (!headId) {
-      return fail(state, [{ type: 'error', text: 'fatal: 当前还没有提交，请先完成首次 commit。' }]);
+      return fail(state, [
+        { type: 'error', text: tx(lang, 'fatal: 当前还没有提交，请先完成首次 commit。', 'fatal: Create your first commit before creating a branch.') },
+      ]);
     }
     const prevBranch = getCurrentBranchName(state) ?? headId;
 
@@ -1439,7 +1790,13 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
     return ok(
       nextState,
       [{ type: 'success', text: `Switched to a new branch '${newBranch}'` }],
-      [{ type: 'CHECKOUT', summary: `创建并切换到分支 ${newBranch}`, affectedCommitIds: [headId] }],
+      [
+        {
+          type: 'CHECKOUT',
+          summary: tx(lang, `创建并切换到分支 ${newBranch}`, `Switched to new branch ${newBranch}`),
+          affectedCommitIds: [headId],
+        },
+      ],
     );
   }
 
@@ -1449,7 +1806,11 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
       { type: 'error', text: `fatal: invalid reference: ${targetBranch}` },
       {
         type: 'hint',
-        text: `分支 '${targetBranch}' 不存在。如需创建并切换，请运行 \`git switch -c ${targetBranch}\`。`,
+        text: tx(
+          lang,
+          `分支 '${targetBranch}' 不存在。如需创建并切换，请运行 \`git switch -c ${targetBranch}\`。`,
+          `Branch '${targetBranch}' does not exist. Use \`git switch -c ${targetBranch}\` to create it.`,
+        ),
       },
     ]);
   }
@@ -1459,7 +1820,7 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
   }
 
   const targetId = state.branches[targetBranch];
-  const dirtyErr = checkDirtyBeforeSwitch(state, targetId);
+  const dirtyErr = checkDirtyBeforeSwitch(state, targetId, lang);
   if (dirtyErr) return dirtyErr;
 
   const prevLabel = getCurrentBranchName(state) ?? resolveHeadCommitId(state) ?? 'HEAD';
@@ -1484,15 +1845,15 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
     [
       {
         type: 'CHECKOUT',
-        summary: `切换 HEAD 到分支 ${targetBranch}`,
+        summary: tx(lang, `切换 HEAD 到分支 ${targetBranch}`, `Switched HEAD to ${targetBranch}`),
         affectedCommitIds: targetId ? [targetId] : undefined,
       },
     ],
   );
 }
 
-function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitCheckout(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -1500,12 +1861,12 @@ function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
   }
 
   if (args[0] === '-b') {
-    return handleGitSwitch(state, ['-c', ...args.slice(1)]);
+    return handleGitSwitch(state, ['-c', ...args.slice(1)], lang);
   }
 
   const target = args[0];
   if (target in state.branches) {
-    return handleGitSwitch(state, [target]);
+    return handleGitSwitch(state, [target], lang);
   }
 
   const targetCommitId = resolveRef(state, target);
@@ -1517,12 +1878,16 @@ function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
       },
       {
         type: 'hint',
-        text: `提示：可用 \`git branch\` 查看分支，或 \`git checkout -b ${target}\` 创建新分支。`,
+        text: tx(
+          lang,
+          `提示：可用 \`git branch\` 查看分支，或 \`git checkout -b ${target}\` 创建新分支。`,
+          `Hint: Run \`git branch\` to list branches, or \`git checkout -b ${target}\` to create one.`,
+        ),
       },
     ]);
   }
 
-  const dirtyErr = checkDirtyBeforeSwitch(state, targetCommitId);
+  const dirtyErr = checkDirtyBeforeSwitch(state, targetCommitId, lang);
   if (dirtyErr) return dirtyErr;
 
   const prevLabel = getCurrentBranchName(state) ?? resolveHeadCommitId(state) ?? 'HEAD';
@@ -1545,13 +1910,26 @@ function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
     nextState,
     [
       { type: 'warning', text: `Note: switching to '${target}' (${targetCommitId}).` },
-      { type: 'warning', text: "You are in 'detached HEAD' state (分离头指针状态)." },
+      {
+        type: 'warning',
+        text: tx(
+          lang,
+          "You are in 'detached HEAD' state (分离头指针状态).",
+          "You are in 'detached HEAD' state.",
+        ),
+      },
       {
         type: 'muted',
         text: `HEAD is now at ${targetCommitId} ${state.commits[targetCommitId].message}`,
       },
     ],
-    [{ type: 'CHECKOUT', summary: `分离 HEAD 检出提交 ${targetCommitId}`, affectedCommitIds: [targetCommitId] }],
+    [
+      {
+        type: 'CHECKOUT',
+        summary: tx(lang, `分离 HEAD 检出提交 ${targetCommitId}`, `Detached HEAD at ${targetCommitId}`),
+        affectedCommitIds: [targetCommitId],
+      },
+    ],
   );
 }
 
@@ -1559,6 +1937,7 @@ function executeMergeIntoHead(
   state: GitRepoState,
   sourceLabel: string,
   targetId: CommitId,
+  lang: Language,
 ): CommandResult {
   const headId = resolveHeadCommitId(state);
   const currentBranch = getCurrentBranchName(state);
@@ -1576,7 +1955,7 @@ function executeMergeIntoHead(
         reflog: appendReflog(state, targetId, 'merge', `Fast-forward to ${sourceLabel}`),
       },
       [{ type: 'success', text: `Fast-forward to ${targetId} (${sourceLabel})` }],
-      [{ type: 'MERGE_FF', summary: `快进至 ${targetId}`, affectedCommitIds: [targetId] }],
+      [{ type: 'MERGE_FF', summary: tx(lang, `快进至 ${targetId}`, `Fast-forwarded to ${targetId}`), affectedCommitIds: [targetId] }],
     );
   }
 
@@ -1606,10 +1985,26 @@ function executeMergeIntoHead(
       },
       [
         { type: 'info', text: `Updating ${headId}..${targetId}` },
-        { type: 'success', text: 'Fast-forward (快进合并：分支指针直接向前移动，无需新建合并提交)' },
-        { type: 'muted', text: `HEAD 现在位于 ${targetId} (${targetNode.message})` },
+        {
+          type: 'success',
+          text: tx(
+            lang,
+            'Fast-forward (快进合并：分支指针直接向前移动，无需新建合并提交)',
+            'Fast-forward (branch pointer moved directly with no extra merge commit)',
+          ),
+        },
+        {
+          type: 'muted',
+          text: `HEAD is now at ${targetId} (${targetNode.message})`,
+        },
       ],
-      [{ type: 'MERGE_FF', summary: `快进合并 ${sourceLabel} -> ${targetId}`, affectedCommitIds: [targetId] }],
+      [
+        {
+          type: 'MERGE_FF',
+          summary: tx(lang, `快进合并 ${sourceLabel} -> ${targetId}`, `Fast-forward merged ${sourceLabel} -> ${targetId}`),
+          affectedCommitIds: [targetId],
+        },
+      ],
     );
   }
 
@@ -1654,7 +2049,11 @@ function executeMergeIntoHead(
       },
       {
         type: 'hint',
-        text: `提示：可点击工作区标红的冲突文件打开「冲突解决器」，或在终端运行 \`cat ${conflictPaths[0]}\` 与 \`resolve ${conflictPaths[0]} --ours|--theirs|--both\` 解决，最后 \`git add\` + \`git commit\`！`,
+        text: tx(
+          lang,
+          `提示：可点击工作区标红的冲突文件打开「冲突解决器」，或在终端运行 \`cat ${conflictPaths[0]}\` 与 \`resolve ${conflictPaths[0]} --ours|--theirs|--both\` 解决，最后 \`git add\` + \`git commit\`！`,
+          `Hint: Click "${conflictPaths[0]}" in Working Dir to resolve visually, or run \`resolve ${conflictPaths[0]} --ours|--theirs|--both\`, then \`git add\` + \`git commit\`.`,
+        ),
       },
     ];
 
@@ -1664,7 +2063,11 @@ function executeMergeIntoHead(
       events: [
         {
           type: 'MERGE_CONFLICT',
-          summary: `合并 ${sourceLabel} 时在 ${conflictPaths.join(', ')} 产生冲突`,
+          summary: tx(
+            lang,
+            `合并 ${sourceLabel} 时在 ${conflictPaths.join(', ')} 产生冲突`,
+            `Merge conflict in ${conflictPaths.join(', ')}`,
+          ),
         },
       ],
       output,
@@ -1701,15 +2104,28 @@ function executeMergeIntoHead(
       reflog: appendReflog(state, newId, 'merge', msg),
     },
     [
-      { type: 'success', text: `Merge made by the 'ort' strategy (三方合并成功).` },
-      { type: 'info', text: `已自动创建双父节点合并提交 ${newId} (${newCommit.hash}): ${msg}` },
+      { type: 'success', text: `Merge made by the 'ort' strategy.` },
+      {
+        type: 'info',
+        text: tx(
+          lang,
+          `已自动创建双父节点合并提交 ${newId} (${newCommit.hash}): ${msg}`,
+          `Created 2-parent merge commit ${newId} (${newCommit.hash}): ${msg}`,
+        ),
+      },
     ],
-    [{ type: 'MERGE_COMMIT', summary: `三方合并创建提交 ${newId}`, affectedCommitIds: [newId] }],
+    [
+      {
+        type: 'MERGE_COMMIT',
+        summary: tx(lang, `三方合并创建提交 ${newId}`, `3-way merge created ${newId}`),
+        affectedCommitIds: [newId],
+      },
+    ],
   );
 }
 
-function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitMerge(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -1728,21 +2144,36 @@ function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
         stagingArea: cloneFileMap(headTree),
         mergeState: null,
       },
-      [{ type: 'info', text: '已中止合并，工作区与暂存区已恢复至 HEAD 状态。' }],
-      [{ type: 'MERGE_ABORT', summary: '中止了合并操作' }],
+      [
+        {
+          type: 'info',
+          text: tx(lang, '已中止合并，工作区与暂存区已恢复至 HEAD 状态。', 'Merge aborted; working tree restored to HEAD.'),
+        },
+      ],
+      [{ type: 'MERGE_ABORT', summary: tx(lang, '中止了合并操作', 'Aborted merge') }],
     );
   }
 
   if (hasActiveMultiStepOp(state)) {
     return fail(state, [
-      { type: 'error', text: 'error: 当前存在未完成的合并或变基操作，请先解决冲突或 --abort。' },
+      {
+        type: 'error',
+        text: tx(lang, 'error: 当前存在未完成的合并或变基操作，请先解决冲突或 --abort。', 'error: Another merge/rebase operation is in progress.'),
+      },
     ]);
   }
 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先 commit 或 stash 后再执行 merge。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 工作区或暂存区有未提交的改动，请先 commit 或 stash 后再执行 merge。',
+          'error: Uncommitted changes present. Commit or stash before merging.',
+        ),
+      },
     ]);
   }
 
@@ -1752,7 +2183,7 @@ function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
     return fail(state, [{ type: 'error', text: `merge: ${targetRef} - not something we can merge` }]);
   }
 
-  return executeMergeIntoHead(state, targetRef, targetId);
+  return executeMergeIntoHead(state, targetRef, targetId, lang);
 }
 
 function replayRebaseCommits(
@@ -1762,6 +2193,7 @@ function replayRebaseCommits(
   originalBranch: string,
   originalHeadId: CommitId,
   commitsToReplay: CommitId[],
+  lang: Language,
 ): CommandResult {
   const currCommits = { ...state.commits };
   let currOntoId = ontoCommitId;
@@ -1811,7 +2243,7 @@ function replayRebaseCommits(
           nextCommitSeq: currSeq,
         },
         success: false,
-        events: [{ type: 'REBASE_CONFLICT', summary: `变基重放 ${cid} 时产生冲突` }],
+        events: [{ type: 'REBASE_CONFLICT', summary: tx(lang, `变基重放 ${cid} 时产生冲突`, `Rebase conflict at ${cid}`) }],
         output: [
           ...logLines,
           ...conflictPaths.map(
@@ -1822,7 +2254,11 @@ function replayRebaseCommits(
           ),
           {
             type: 'hint',
-            text: '请解决冲突并执行 `git add <file>` 后运行 `git rebase --continue`（或 `git rebase --abort` 撤销）。',
+            text: tx(
+              lang,
+              '请解决冲突并执行 `git add <file>` 后运行 `git rebase --continue`（或 `git rebase --abort` 撤销）。',
+              'Resolve conflicts, run `git add <file>`, then `git rebase --continue` (or `--abort`).',
+            ),
           },
         ],
       };
@@ -1880,21 +2316,29 @@ function replayRebaseCommits(
       },
       {
         type: 'muted',
-        text: `变基完成：生成了全新的线性提交 (${createdIds.join(' -> ')})，原来的旧提交在图中已变为半透明游离节点。`,
+        text: tx(
+          lang,
+          `变基完成：生成了全新的线性提交 (${createdIds.join(' -> ')})，原来的旧提交在图中已变为半透明游离节点。`,
+          `Rebase complete: created linear commits (${createdIds.join(' -> ')}); old commits are now faded orphaned nodes.`,
+        ),
       },
     ],
     [
       {
         type: 'REBASE',
-        summary: `将 ${originalBranch} 变基到 ${ontoBranch} 之上 (${createdIds.join(' -> ')})`,
+        summary: tx(
+          lang,
+          `将 ${originalBranch} 变基到 ${ontoBranch} 之上 (${createdIds.join(' -> ')})`,
+          `Rebased ${originalBranch} onto ${ontoBranch} (${createdIds.join(' -> ')})`,
+        ),
         affectedCommitIds: createdIds,
       },
     ],
   );
 }
 
-function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitRebase(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -1918,8 +2362,17 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
         stagingArea: cloneFileMap(origTree),
         rebaseState: null,
       },
-      [{ type: 'info', text: `已中止变基，分支 '${originalBranch}' 已恢复至 ${originalHeadId}。` }],
-      [{ type: 'REBASE_ABORT', summary: '中止了变基操作' }],
+      [
+        {
+          type: 'info',
+          text: tx(
+            lang,
+            `已中止变基，分支 '${originalBranch}' 已恢复至 ${originalHeadId}。`,
+            `Rebase aborted; branch '${originalBranch}' restored to ${originalHeadId}.`,
+          ),
+        },
+      ],
+      [{ type: 'REBASE_ABORT', summary: tx(lang, '中止了变基操作', 'Aborted rebase') }],
     );
   }
 
@@ -1931,14 +2384,18 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
       return fail(state, [
         {
           type: 'error',
-          text: 'error: 仍有未解决的冲突，请先解决冲突并 `git add` 后再运行 `git rebase --continue`。',
+          text: tx(
+            lang,
+            'error: 仍有未解决的冲突，请先解决冲突并 `git add` 后再运行 `git rebase --continue`。',
+            'error: Unresolved conflicts remain. Resolve & `git add` before `git rebase --continue`.',
+          ),
         },
       ]);
     }
     const rs = state.rebaseState;
     const origNode = rs.currentCommitId ? state.commits[rs.currentCommitId] : null;
     if (!origNode) {
-      return fail(state, [{ type: 'error', text: '内部错误：缺少当前重放提交。' }]);
+      return fail(state, [{ type: 'error', text: 'Internal error: missing current rebase commit.' }]);
     }
     const newId = generateRebasedCommitId(origNode.id, state.commits);
     const rebasedNode = createCommitNode({
@@ -1964,11 +2421,14 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
       rs.originalBranch,
       rs.originalHeadId,
       rs.remainingCommitIds,
+      lang,
     );
   }
 
   if (hasActiveMultiStepOp(state)) {
-    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并/变基/摘取操作。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, 'error: 当前存在未完成的合并/变基/摘取操作。', 'error: Another operation is in progress.') },
+    ]);
   }
 
   const diff = computeWorkspaceDiff(state);
@@ -1981,16 +2441,17 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
   const currentBranch = getCurrentBranchName(state);
   if (!currentBranch) {
     return fail(state, [
-      { type: 'error', text: 'error: 请先切换到一个分支上再执行 `git rebase`。' },
+      { type: 'error', text: tx(lang, 'error: 请先切换到一个分支上再执行 `git rebase`。', 'error: Switch to a branch before running `git rebase`.') },
     ]);
   }
 
   const headId = resolveHeadCommitId(state);
   if (!headId) {
-    return fail(state, [{ type: 'error', text: 'error: 当前分支还没有任何提交。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, 'error: 当前分支还没有任何提交。', 'error: Current branch has no commits yet.') },
+    ]);
   }
 
-  // Parse flags: -i / --interactive / --squash / -m <msg>
   let interactive = false;
   let directSquash = false;
   let squashMsg: string | null = null;
@@ -2025,19 +2486,20 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
     (n) => n.parentIds.length <= 1,
   );
 
-  // Interactive rebase (`git rebase -i <base>`)
   if (interactive) {
     if (toReplayNodes.length === 0) {
-      return ok(state, [{ type: 'info', text: '没有需要交互式变基的提交。' }]);
+      return ok(state, [
+        { type: 'info', text: tx(lang, '没有需要交互式变基的提交。', 'Nothing to rebase (already up to date).') },
+      ]);
     }
     const session: InteractiveRebaseSession = {
       ontoRef,
       ontoCommitId: ontoId,
       originalBranch: currentBranch,
       originalHeadId: headId,
-      entries: toReplayNodes.map((n, idx) => ({
+      entries: toReplayNodes.map((n) => ({
         commitId: n.id,
-        action: idx === 0 ? 'pick' : 'pick',
+        action: 'pick',
         message: n.message,
       })),
     };
@@ -2049,20 +2511,29 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
       output: [
         {
           type: 'info',
-          text: `已打开交互式变基计划编辑器（基底：${ontoRef} [${ontoId}]，共 ${toReplayNodes.length} 个提交）。`,
+          text: tx(
+            lang,
+            `已打开交互式变基计划编辑器（基底：${ontoRef} [${ontoId}]，共 ${toReplayNodes.length} 个提交）。`,
+            `Opened Interactive Rebase Planner (onto ${ontoRef} [${ontoId}], ${toReplayNodes.length} commits).`,
+          ),
         },
         {
           type: 'hint',
-          text: '提示：可在弹窗中将后续提交设为 squash / fixup 压缩为 1 个干净提交，也可直接在终端运行 `git rebase --squash ' + ontoRef + ' -m "提交信息"`！',
+          text: tx(
+            lang,
+            `提示：可在弹窗中将后续提交设为 squash / fixup 压缩为 1 个干净提交，也可运行 \`git rebase --squash ${ontoRef} -m "提交信息"\`！`,
+            `Tip: Pick squash/fixup in the modal to collapse commits, or run \`git rebase --squash ${ontoRef} -m "commit msg"\`.`,
+          ),
         },
       ],
     };
   }
 
-  // Direct CLI squash (`git rebase --squash <base> [-m "..."]`)
   if (directSquash) {
     if (toReplayNodes.length === 0) {
-      return ok(state, [{ type: 'info', text: '当前分支没有可压缩的新提交。' }]);
+      return ok(state, [
+        { type: 'info', text: tx(lang, '当前分支没有可压缩的新提交。', 'No commits to squash.') },
+      ]);
     }
     const session: InteractiveRebaseSession = {
       ontoRef,
@@ -2075,7 +2546,7 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
         message: idx === 0 && squashMsg ? squashMsg : n.message,
       })),
     };
-    return executeInteractiveRebasePlan(state, session, session.entries);
+    return executeInteractiveRebasePlan(state, session, session.entries, lang);
   }
 
   if (headId === ontoId || isAncestor(state.commits, ontoId, headId)) {
@@ -2093,7 +2564,13 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
         reflog: appendReflog(state, ontoId, 'rebase', `Fast-forward to ${ontoRef}`, currentBranch),
       },
       [{ type: 'success', text: `Fast-forwarded ${currentBranch} to ${ontoRef} (${ontoId}).` }],
-      [{ type: 'REBASE', summary: `快进变基 ${currentBranch} -> ${ontoId}`, affectedCommitIds: [ontoId] }],
+      [
+        {
+          type: 'REBASE',
+          summary: tx(lang, `快进变基 ${currentBranch} -> ${ontoId}`, `Fast-forward rebased ${currentBranch} -> ${ontoId}`),
+          affectedCommitIds: [ontoId],
+        },
+      ],
     );
   }
 
@@ -2104,13 +2581,15 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
     currentBranch,
     headId,
     toReplayNodes.map((n) => n.id),
+    lang,
   );
 }
 
-/**
- * git cherry-pick <commit...> | --continue | --abort
- */
-function applyCherryPickList(state: GitRepoState, commitIds: CommitId[]): CommandResult {
+function applyCherryPickList(
+  state: GitRepoState,
+  commitIds: CommitId[],
+  lang: Language,
+): CommandResult {
   let currState = state;
   const createdIds: CommitId[] = [];
   const logLines: TerminalOutputLine[] = [];
@@ -2151,7 +2630,12 @@ function applyCherryPickList(state: GitRepoState, commitIds: CommitId[]): Comman
           },
         },
         success: false,
-        events: [{ type: 'CHERRY_PICK_CONFLICT', summary: `摘取 ${srcId} 时产生冲突` }],
+        events: [
+          {
+            type: 'CHERRY_PICK_CONFLICT',
+            summary: tx(lang, `摘取 ${srcId} 时产生冲突`, `Cherry-pick conflict at ${srcId}`),
+          },
+        ],
         output: [
           ...logLines,
           ...conflictPaths.map(
@@ -2162,7 +2646,11 @@ function applyCherryPickList(state: GitRepoState, commitIds: CommitId[]): Comman
           ),
           {
             type: 'hint',
-            text: '请解决冲突并 `git add <file>` 后执行 `git cherry-pick --continue`（或 `--abort`）。',
+            text: tx(
+              lang,
+              '请解决冲突并 `git add <file>` 后执行 `git cherry-pick --continue`（或 `--abort`）。',
+              'Resolve conflicts, `git add <file>`, then run `git cherry-pick --continue` (or `--abort`).',
+            ),
           },
         ],
       };
@@ -2206,21 +2694,29 @@ function applyCherryPickList(state: GitRepoState, commitIds: CommitId[]): Comman
     });
     logLines.push({
       type: 'muted',
-      text: `已将 ${srcId} 的改动精准复制到当前分支，生成新提交 ${newId}。`,
+      text: tx(
+        lang,
+        `已将 ${srcId} 的改动精准复制到当前分支，生成新提交 ${newId}。`,
+        `Copied patch from ${srcId} onto current branch as new commit ${newId}.`,
+      ),
     });
   }
 
   return ok(currState, logLines, [
     {
       type: 'CHERRY_PICK',
-      summary: `cherry-pick 生成新提交 ${createdIds.join(', ')}`,
+      summary: tx(
+        lang,
+        `cherry-pick 生成新提交 ${createdIds.join(', ')}`,
+        `Cherry-picked -> ${createdIds.join(', ')}`,
+      ),
       affectedCommitIds: createdIds,
     },
   ]);
 }
 
-function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitCherryPick(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -2241,7 +2737,7 @@ function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult
         stagingArea: cloneFileMap(headTree),
         cherryPickState: null,
       },
-      [{ type: 'info', text: '已中止 cherry-pick，工作区已恢复至 HEAD。' }],
+      [{ type: 'info', text: tx(lang, '已中止 cherry-pick，工作区已恢复至 HEAD。', 'Cherry-pick aborted; working tree restored to HEAD.') }],
     );
   }
 
@@ -2251,14 +2747,14 @@ function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult
     }
     if (hasUnresolvedConflicts(state)) {
       return fail(state, [
-        { type: 'error', text: 'error: 仍有未解决的冲突，请解决并 `git add` 后再 `--continue`。' },
+        { type: 'error', text: tx(lang, 'error: 仍有未解决的冲突，请解决并 `git add` 后再 `--continue`。', 'error: Unresolved conflicts remain.') },
       ]);
     }
     const cp = state.cherryPickState;
     const srcNode = state.commits[cp.sourceCommitId];
     const headId = resolveHeadCommitId(state);
     if (!srcNode || !headId) {
-      return fail(state, [{ type: 'error', text: '内部错误：找不到 cherry-pick 源提交。' }]);
+      return fail(state, [{ type: 'error', text: 'Internal error: missing cherry-pick source commit.' }]);
     }
     const newId = generateRebasedCommitId(srcNode.id, state.commits);
     const newCommit = createCommitNode({
@@ -2286,29 +2782,38 @@ function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult
     };
 
     if (cp.remainingCommitIds.length > 0) {
-      return applyCherryPickList(intermediate, cp.remainingCommitIds);
+      return applyCherryPickList(intermediate, cp.remainingCommitIds, lang);
     }
     return ok(
       intermediate,
-      [{ type: 'success', text: `已完成 cherry-pick，生成提交 ${newId}: ${newCommit.message}` }],
-      [{ type: 'CHERRY_PICK', summary: `完成 cherry-pick -> ${newId}`, affectedCommitIds: [newId] }],
+      [{ type: 'success', text: `Completed cherry-pick -> ${newId}: ${newCommit.message}` }],
+      [{ type: 'CHERRY_PICK', summary: `cherry-pick -> ${newId}`, affectedCommitIds: [newId] }],
     );
   }
 
   if (hasActiveMultiStepOp(state)) {
-    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并/变基操作。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, 'error: 当前存在未完成的合并/变基操作。', 'error: Another merge/rebase is in progress.') },
+    ]);
   }
 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区或暂存区有未提交改动，请先提交或 stash 后再 cherry-pick。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 工作区或暂存区有未提交改动，请先提交或 stash 后再 cherry-pick。',
+          'error: Uncommitted changes present. Commit or stash before cherry-pick.',
+        ),
+      },
     ]);
   }
 
   const headId = resolveHeadCommitId(state);
   if (!headId) {
-    return fail(state, [{ type: 'error', text: 'error: 当前分支尚无任何提交。' }]);
+    return fail(state, [{ type: 'error', text: 'error: HEAD does not point to any commit.' }]);
   }
 
   const resolvedIds: CommitId[] = [];
@@ -2320,14 +2825,11 @@ function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult
     resolvedIds.push(cid);
   }
 
-  return applyCherryPickList(state, resolvedIds);
+  return applyCherryPickList(state, resolvedIds, lang);
 }
 
-/**
- * git reset [--soft | --mixed | --hard] [<ref>]
- */
-function handleGitReset(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitReset(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   let mode: 'soft' | 'mixed' | 'hard' = 'mixed';
@@ -2348,7 +2850,14 @@ function handleGitReset(state: GitRepoState, args: string[]): CommandResult {
   if (!targetId || !state.commits[targetId]) {
     return fail(state, [
       { type: 'error', text: `fatal: ambiguous argument '${targetRef}': unknown revision` },
-      { type: 'hint', text: '示例：git reset --soft HEAD~1  或  git reset --hard c2  或  git reset --hard HEAD@{1}' },
+      {
+        type: 'hint',
+        text: tx(
+          lang,
+          '示例：git reset --soft HEAD~1  或  git reset --hard c2  或  git reset --hard HEAD@{1}',
+          'Example: git reset --soft HEAD~1  or  git reset --hard c2  or  git reset --hard HEAD@{1}',
+        ),
+      },
     ]);
   }
 
@@ -2381,10 +2890,22 @@ function handleGitReset(state: GitRepoState, args: string[]): CommandResult {
 
   const modeHint =
     mode === 'soft'
-      ? '（--soft：仅移动分支/HEAD 指针，原提交改动已保留在「暂存区」）'
+      ? tx(
+          lang,
+          '（--soft：仅移动分支/HEAD 指针，原提交改动已保留在「暂存区」）',
+          '(--soft: moved HEAD/branch only; previous changes remain staged in Index)',
+        )
       : mode === 'mixed'
-        ? '（--mixed：移动指针并重置暂存区，原改动保留在「工作区」未暂存）'
-        : '（--hard：指针、暂存区与工作区全部强行对齐至目标提交快照！）';
+        ? tx(
+            lang,
+            '（--mixed：移动指针并重置暂存区，原改动保留在「工作区」未暂存）',
+            '(--mixed: moved HEAD and reset Index; changes remain unstaged in Working Dir)',
+          )
+        : tx(
+            lang,
+            '（--hard：指针、暂存区与工作区全部强行对齐至目标提交快照！）',
+            '(--hard: reset HEAD, Index, and Working Directory to match target commit!)',
+          );
 
   return ok(
     nextState,
@@ -2395,15 +2916,18 @@ function handleGitReset(state: GitRepoState, args: string[]): CommandResult {
       },
       { type: 'muted', text: modeHint },
     ],
-    [{ type: 'RESET', summary: `reset --${mode} 到 ${targetId}`, affectedCommitIds: [targetId] }],
+    [
+      {
+        type: 'RESET',
+        summary: tx(lang, `reset --${mode} 到 ${targetId}`, `reset --${mode} to ${targetId}`),
+        affectedCommitIds: [targetId],
+      },
+    ],
   );
 }
 
-/**
- * git revert <commit> | --continue | --abort
- */
-function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitRevert(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (args.length === 0) {
@@ -2424,7 +2948,7 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
         stagingArea: cloneFileMap(headTree),
         revertState: null,
       },
-      [{ type: 'info', text: '已中止 revert，工作区已恢复至 HEAD。' }],
+      [{ type: 'info', text: tx(lang, '已中止 revert，工作区已恢复至 HEAD。', 'Revert aborted; working tree restored to HEAD.') }],
     );
   }
 
@@ -2434,13 +2958,13 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
     }
     if (hasUnresolvedConflicts(state)) {
       return fail(state, [
-        { type: 'error', text: 'error: 仍有未解决的冲突，请解决并 `git add` 后再 `--continue`。' },
+        { type: 'error', text: tx(lang, 'error: 仍有未解决的冲突。', 'error: Unresolved conflicts remain.') },
       ]);
     }
     const targetNode = state.commits[state.revertState.targetCommitId];
     const headId = resolveHeadCommitId(state);
     if (!targetNode || !headId) {
-      return fail(state, [{ type: 'error', text: '内部错误：找不到 revert 目标提交。' }]);
+      return fail(state, [{ type: 'error', text: 'Internal error: missing revert target commit.' }]);
     }
     const newId = `c${state.nextCommitSeq}`;
     const msg = `Revert "${targetNode.message}"`;
@@ -2466,25 +2990,34 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
         nextCommitSeq: state.nextCommitSeq + 1,
         reflog: appendReflog(state, newId, 'revert', msg),
       },
-      [{ type: 'success', text: `已完成 revert，生成新提交 ${newId}: ${msg}` }],
-      [{ type: 'REVERT', summary: `完成 revert -> ${newId}`, affectedCommitIds: [newId] }],
+      [{ type: 'success', text: `Completed revert -> ${newId}: ${msg}` }],
+      [{ type: 'REVERT', summary: `revert -> ${newId}`, affectedCommitIds: [newId] }],
     );
   }
 
   if (hasActiveMultiStepOp(state)) {
-    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并或变基操作。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, 'error: 当前存在未完成的合并或变基操作。', 'error: Another merge/rebase is in progress.') },
+    ]);
   }
 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区有未提交改动，请先提交或 stash 后再执行 revert。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 工作区有未提交改动，请先提交或 stash 后再执行 revert。',
+          'error: Uncommitted changes present. Commit or stash before reverting.',
+        ),
+      },
     ]);
   }
 
   const headId = resolveHeadCommitId(state);
   if (!headId) {
-    return fail(state, [{ type: 'error', text: 'error: 当前分支尚无任何提交。' }]);
+    return fail(state, [{ type: 'error', text: 'error: HEAD has no commits yet.' }]);
   }
 
   const targetRef = args[0];
@@ -2502,7 +3035,6 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
   const currentBranch = getCurrentBranchName(state);
   const oursLabel = currentBranch ? `HEAD (${currentBranch})` : `HEAD (${headId})`;
 
-  // Reverse 3-way merge: base = target.tree, ours = HEAD.tree, theirs = target.parent.tree
   const { mergedTree, workingTree, conflicts } = threeWayMerge(
     targetNode.tree,
     headTree,
@@ -2521,7 +3053,7 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
         revertState: { targetCommitId: targetId, conflicts },
       },
       success: false,
-      events: [{ type: 'REVERT_CONFLICT', summary: `revert ${targetId} 时产生冲突` }],
+      events: [{ type: 'REVERT_CONFLICT', summary: tx(lang, `revert ${targetId} 时产生冲突`, `Revert conflict at ${targetId}`) }],
       output: [
         ...conflictPaths.map(
           (p): TerminalOutputLine => ({
@@ -2531,7 +3063,11 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
         ),
         {
           type: 'hint',
-          text: '请解决冲突并 `git add <file>` 后执行 `git revert --continue`（或 `--abort`）。',
+          text: tx(
+            lang,
+            '请解决冲突并 `git add <file>` 后执行 `git revert --continue`（或 `--abort`）。',
+            'Resolve conflicts, `git add <file>`, then run `git revert --continue` (or `--abort`).',
+          ),
         },
       ],
     };
@@ -2570,18 +3106,25 @@ function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
       },
       {
         type: 'muted',
-        text: `安全撤销完成：已用新增的反向提交 ${newId} 抵消 ${targetId} 的改动，原有公共历史完全保留！`,
+        text: tx(
+          lang,
+          `安全撤销完成：已用新增的反向提交 ${newId} 抵消 ${targetId} 的改动，原有公共历史完全保留！`,
+          `Safe undo complete: created inverse commit ${newId} undoing ${targetId} while keeping history intact!`,
+        ),
       },
     ],
-    [{ type: 'REVERT', summary: `安全撤销 ${targetId} -> 生成 ${newId}`, affectedCommitIds: [newId] }],
+    [
+      {
+        type: 'REVERT',
+        summary: tx(lang, `安全撤销 ${targetId} -> 生成 ${newId}`, `Reverted ${targetId} -> ${newId}`),
+        affectedCommitIds: [newId],
+      },
+    ],
   );
 }
 
-/**
- * git stash [push [-m "<msg>"] | pop | apply | list | drop | clear]
- */
-function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitStash(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   const sub = args[0] ?? 'push';
@@ -2589,7 +3132,9 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
 
   if (sub === 'list') {
     if (stashes.length === 0) {
-      return ok(state, [{ type: 'muted', text: '(储藏栈为空 — 没有已储藏的记录)' }]);
+      return ok(state, [
+        { type: 'muted', text: tx(lang, '(储藏栈为空 — 没有已储藏的记录)', '(stash stack is empty)') },
+      ]);
     }
     return ok(
       state,
@@ -2602,11 +3147,15 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
 
   if (sub === 'push' || sub === 'save') {
     if (hasActiveMultiStepOp(state)) {
-      return fail(state, [{ type: 'error', text: 'error: 合并或变基冲突期间无法执行 stash。' }]);
+      return fail(state, [
+        { type: 'error', text: tx(lang, 'error: 合并或变基冲突期间无法执行 stash。', 'error: Cannot stash during conflict resolution.') },
+      ]);
     }
     const diff = computeWorkspaceDiff(state);
     if (diff.isClean) {
-      return ok(state, [{ type: 'muted', text: 'No local changes to save (工作区干净，无需储藏)' }]);
+      return ok(state, [
+        { type: 'muted', text: 'No local changes to save' },
+      ]);
     }
 
     let customMsg = '';
@@ -2644,9 +3193,21 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
       nextState,
       [
         { type: 'success', text: `Saved working directory and index state: "${message}"` },
-        { type: 'muted', text: '工作区与暂存区已临时清空恢复至 HEAD，现在可放心切换分支！' },
+        {
+          type: 'muted',
+          text: tx(
+            lang,
+            '工作区与暂存区已临时清空恢复至 HEAD，现在可放心切换分支！',
+            'Working tree and index restored to HEAD; safe to switch branches now!',
+          ),
+        },
       ],
-      [{ type: 'STASH_PUSH', summary: `储藏了工作区改动 (${message})` }],
+      [
+        {
+          type: 'STASH_PUSH',
+          summary: tx(lang, `储藏了工作区改动 (${message})`, `Stashed workspace changes (${message})`),
+        },
+      ],
     );
   }
 
@@ -2680,13 +3241,16 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
       return fail(state, [
         {
           type: 'error',
-          text: `CONFLICT: 恢复 stash@{${idx}} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，已保留储藏记录。`,
+          text: tx(
+            lang,
+            `CONFLICT: 恢复 stash@{${idx}} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，已保留储藏记录。`,
+            `CONFLICT restoring stash@{${idx}} in ${Object.keys(conflicts).join(', ')}; stash entry kept.`,
+          ),
         },
       ]);
     }
 
-    const nextStashes =
-      sub === 'pop' ? stashes.filter((_, i) => i !== idx) : stashes;
+    const nextStashes = sub === 'pop' ? stashes.filter((_, i) => i !== idx) : stashes;
 
     const nextState: GitRepoState = {
       ...state,
@@ -2704,16 +3268,39 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
       [
         {
           type: 'success',
-          text:
+          text: tx(
+            lang,
             sub === 'pop'
               ? `已恢复并弹出 stash@{${idx}} ("${target.message}")`
               : `已应用 stash@{${idx}} ("${target.message}")`,
+            sub === 'pop'
+              ? `Applied and dropped stash@{${idx}} ("${target.message}")`
+              : `Applied stash@{${idx}} ("${target.message}")`,
+          ),
         },
         ...(restoredFiles.length > 0
-          ? [{ type: 'muted' as const, text: `已还原改动文件：${restoredFiles.join(', ')}` }]
+          ? [
+              {
+                type: 'muted' as const,
+                text: tx(
+                  lang,
+                  `已还原改动文件：${restoredFiles.join(', ')}`,
+                  `Restored files: ${restoredFiles.join(', ')}`,
+                ),
+              },
+            ]
           : []),
       ],
-      [{ type: 'STASH_POP', summary: `${sub === 'pop' ? '弹出' : '应用'}了 stash@{${idx}}` }],
+      [
+        {
+          type: 'STASH_POP',
+          summary: tx(
+            lang,
+            `${sub === 'pop' ? '弹出' : '应用'}了 stash@{${idx}}`,
+            `${sub === 'pop' ? 'Popped' : 'Applied'} stash@{${idx}}`,
+          ),
+        },
+      ],
     );
   }
 
@@ -2729,33 +3316,33 @@ function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
   }
 
   if (sub === 'clear') {
-    return ok({ ...state, stashes: [] }, [{ type: 'info', text: '已清空全部 stash 记录。' }]);
+    return ok(
+      { ...state, stashes: [] },
+      [{ type: 'info', text: tx(lang, '已清空全部 stash 记录。', 'Cleared all stash entries.') }],
+    );
   }
 
   return fail(state, [
     { type: 'error', text: `error: unknown stash subcommand '${sub}'` },
-    { type: 'hint', text: '支持用法：git stash [push [-m "..."] | pop | apply | list | drop]' },
+    { type: 'hint', text: 'Usage: git stash [push [-m "..."] | pop | apply | list | drop]' },
   ]);
 }
 
-/**
- * git reflog
- */
-function handleGitReflog(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitReflog(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   const list = state.reflog ?? [];
   if (list.length === 0) {
     const headId = resolveHeadCommitId(state);
     if (!headId || !state.commits[headId]) {
-      return ok(state, [{ type: 'muted', text: '(暂无 reflog 记录)' }]);
+      return ok(state, [{ type: 'muted', text: tx(lang, '(暂无 reflog 记录)', '(no reflog entries yet)') }]);
     }
     const node = state.commits[headId];
     return ok(
       state,
       [{ type: 'info', text: `${node.id} (${node.hash}) HEAD@{0}: initial: ${node.message}` }],
-      [{ type: 'REFLOG', summary: '查看了 HEAD 引用日志 (reflog)' }],
+      [{ type: 'REFLOG', summary: tx(lang, '查看了 HEAD 引用日志 (reflog)', 'Inspected HEAD reflog') }],
     );
   }
 
@@ -2773,25 +3360,40 @@ function handleGitReflog(state: GitRepoState, args: string[]): CommandResult {
     }),
     {
       type: 'hint',
-      text: '提示：你可以使用 `git reset --hard <commitId>` 或 `git reset --hard HEAD@{1}` 瞬间找回历史提交！',
+      text: tx(
+        lang,
+        '提示：你可以使用 `git reset --hard <commitId>` 或 `git reset --hard HEAD@{1}` 瞬间找回历史提交！',
+        'Hint: Run `git reset --hard <commitId>` or `git reset --hard HEAD@{1}` to rescue lost commits!',
+      ),
     },
   ];
 
-  return ok(state, output, [{ type: 'REFLOG', summary: '查看了 HEAD 引用日志 (reflog)' }]);
+  return ok(state, output, [
+    { type: 'REFLOG', summary: tx(lang, '查看了 HEAD 引用日志 (reflog)', 'Inspected HEAD reflog') },
+  ]);
 }
 
-function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
-  const err = requireInit(state);
+function handleGitPull(state: GitRepoState, args: string[], lang: Language): CommandResult {
+  const err = requireInit(state, lang);
   if (err) return err;
 
   if (hasActiveMultiStepOp(state)) {
-    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并或变基操作。' }]);
+    return fail(state, [
+      { type: 'error', text: tx(lang, 'error: 当前存在未完成的合并或变基操作。', 'error: Another merge/rebase is in progress.') },
+    ]);
   }
 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先提交或 stash 后再执行 `git pull`。' },
+      {
+        type: 'error',
+        text: tx(
+          lang,
+          'error: 工作区或暂存区有未提交的改动，请先提交或 stash 后再执行 `git pull`。',
+          'error: Uncommitted changes present. Commit or stash before pulling.',
+        ),
+      },
     ]);
   }
 
@@ -2809,7 +3411,7 @@ function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
   const remoteName = positional[0] ?? (Object.keys(state.remotes)[0] || 'origin');
   const branchName = positional[1] ?? currentBranch ?? 'main';
 
-  const fetchRes = performFetch(state, remoteName);
+  const fetchRes = performFetch(state, remoteName, lang);
   if (!fetchRes.success) {
     return {
       nextState: fetchRes.nextState,
@@ -2828,15 +3430,22 @@ function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
       fetchedState,
       [
         ...fetchRes.output,
-        { type: 'muted', text: `远程仓库 '${remoteName}' 上暂无分支 '${branchName}'。` },
+        {
+          type: 'muted',
+          text: tx(
+            lang,
+            `远程仓库 '${remoteName}' 上暂无分支 '${branchName}'。`,
+            `Remote '${remoteName}' does not have branch '${branchName}' yet.`,
+          ),
+        },
       ],
       fetchRes.events,
     );
   }
 
   const integrateRes = useRebase
-    ? handleGitRebase(fetchedState, [trackingKey])
-    : executeMergeIntoHead(fetchedState, trackingKey, remoteTip);
+    ? handleGitRebase(fetchedState, [trackingKey], lang)
+    : executeMergeIntoHead(fetchedState, trackingKey, remoteTip, lang);
 
   return {
     nextState: integrateRes.nextState,
@@ -2846,7 +3455,16 @@ function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
       ...fetchRes.events,
       ...integrateRes.events,
       ...(integrateRes.success
-        ? [{ type: 'PULL' as const, summary: `从 ${trackingKey} 拉取并整合更新` }]
+        ? [
+            {
+              type: 'PULL' as const,
+              summary: tx(
+                lang,
+                `从 ${trackingKey} 拉取并整合更新`,
+                `Pulled and integrated updates from ${trackingKey}`,
+              ),
+            },
+          ]
         : []),
     ],
   };

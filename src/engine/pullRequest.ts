@@ -1,3 +1,4 @@
+import type { Language } from '../i18n/types';
 import { findLCA, getCommitRange, isAncestor } from './dag';
 import { threeWayMerge } from './diff';
 import { createCommitNode, generateRebasedCommitId } from './hash';
@@ -27,14 +28,23 @@ export function createPullRequest(
     title: string;
     description?: string;
   },
+  lang: Language = 'zh',
 ): CommandResult {
+  const L = (zh: string, en: string) => (lang === 'en' ? en : zh);
+
   if (!state.remoteRepo || Object.keys(state.remotes).length === 0) {
     return {
       nextState: state,
       success: false,
       events: [],
       output: [
-        { type: 'error', text: '无法创建 Pull Request：尚未关联远程 GitHub 仓库。' },
+        {
+          type: 'error',
+          text: L(
+            '无法创建 Pull Request：尚未关联远程 GitHub 仓库。',
+            'Cannot create Pull Request: no remote GitHub repository linked.',
+          ),
+        },
       ],
     };
   }
@@ -47,7 +57,12 @@ export function createPullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: '请选择源分支（head）与目标分支（base）。' }],
+      output: [
+        {
+          type: 'error',
+          text: L('请选择源分支（head）与目标分支（base）。', 'Please specify both head and base branches.'),
+        },
+      ],
     };
   }
 
@@ -56,7 +71,12 @@ export function createPullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: '源分支与目标分支不能相同。' }],
+      output: [
+        {
+          type: 'error',
+          text: L('源分支与目标分支不能相同。', 'Source and target branches must be different.'),
+        },
+      ],
     };
   }
 
@@ -69,8 +89,20 @@ export function createPullRequest(
       success: false,
       events: [],
       output: [
-        { type: 'error', text: `远程仓库中不存在分支 '${sourceBranch}'。` },
-        { type: 'hint', text: `提示：请先执行 \`git push -u origin ${sourceBranch}\` 将分支推送到 GitHub。` },
+        {
+          type: 'error',
+          text: L(
+            `远程仓库中不存在分支 '${sourceBranch}'。`,
+            `Remote branch '${sourceBranch}' does not exist.`,
+          ),
+        },
+        {
+          type: 'hint',
+          text: L(
+            `提示：请先执行 \`git push -u origin ${sourceBranch}\` 将分支推送到 GitHub。`,
+            `Hint: Push the branch first using \`git push -u origin ${sourceBranch}\`.`,
+          ),
+        },
       ],
     };
   }
@@ -80,7 +112,15 @@ export function createPullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: `远程仓库中不存在目标分支 '${targetBranch}'。` }],
+      output: [
+        {
+          type: 'error',
+          text: L(
+            `远程仓库中不存在目标分支 '${targetBranch}'。`,
+            `Remote target branch '${targetBranch}' does not exist.`,
+          ),
+        },
+      ],
     };
   }
 
@@ -92,7 +132,10 @@ export function createPullRequest(
       output: [
         {
           type: 'warning',
-          text: `分支 '${sourceBranch}' 相比 '${targetBranch}' 没有需要合并的新提交。`,
+          text: L(
+            `分支 '${sourceBranch}' 相比 '${targetBranch}' 没有需要合并的新提交。`,
+            `Branch '${sourceBranch}' has no new commits ahead of '${targetBranch}'.`,
+          ),
         },
       ],
     };
@@ -110,7 +153,10 @@ export function createPullRequest(
       output: [
         {
           type: 'warning',
-          text: `已存在进行中的 PR #${duplicateOpen.id} (${sourceBranch} -> ${targetBranch})，可直接合并它。`,
+          text: L(
+            `已存在进行中的 PR #${duplicateOpen.id} (${sourceBranch} -> ${targetBranch})，可直接合并它。`,
+            `An open PR #${duplicateOpen.id} (${sourceBranch} -> ${targetBranch}) already exists.`,
+          ),
         },
       ],
     };
@@ -136,15 +182,29 @@ export function createPullRequest(
   return {
     nextState: { ...state, remoteRepo: nextRemote },
     success: true,
-    events: [{ type: 'PR_CREATE', summary: `在 GitHub 创建了 PR #${newPr.id}: ${newPr.title}` }],
+    events: [
+      {
+        type: 'PR_CREATE',
+        summary: L(
+          `在 GitHub 创建了 PR #${newPr.id}: ${newPr.title}`,
+          `Created GitHub PR #${newPr.id}: ${newPr.title}`,
+        ),
+      },
+    ],
     output: [
       {
         type: 'success',
-        text: `已创建 GitHub Pull Request #${newPr.id}: "${newPr.title}" (${sourceBranch} -> ${targetBranch})`,
+        text: L(
+          `已创建 GitHub Pull Request #${newPr.id}: "${newPr.title}" (${sourceBranch} -> ${targetBranch})`,
+          `Created GitHub Pull Request #${newPr.id}: "${newPr.title}" (${sourceBranch} -> ${targetBranch})`,
+        ),
       },
       {
         type: 'hint',
-        text: '提示：可在右侧 GitHub PR 面板选择 Merge Commit / Squash / Rebase 三种策略之一完成合并，或在终端运行 `gh pr merge 1 --merge|--squash|--rebase`。',
+        text: L(
+          '提示：可在右侧 GitHub PR 面板选择 Merge Commit / Squash / Rebase 三种策略之一完成合并，或在终端运行 `gh pr merge 1 --merge|--squash|--rebase`。',
+          'Tip: Open the GitHub PR modal to pick Merge Commit / Squash / Rebase, or run `gh pr merge 1 --merge|--squash|--rebase`.',
+        ),
       },
     ],
   };
@@ -155,13 +215,18 @@ export function mergePullRequest(
   prId: number,
   strategy: PrMergeStrategy,
   customMessage?: string,
+  lang: Language = 'zh',
 ): CommandResult {
+  const L = (zh: string, en: string) => (lang === 'en' ? en : zh);
+
   if (!state.remoteRepo) {
     return {
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: '没有关联的远程 GitHub 仓库。' }],
+      output: [
+        { type: 'error', text: L('没有关联的远程 GitHub 仓库。', 'No remote GitHub repository linked.') },
+      ],
     };
   }
 
@@ -173,7 +238,9 @@ export function mergePullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: `未找到编号为 #${prId} 的 Pull Request。` }],
+      output: [
+        { type: 'error', text: L(`未找到编号为 #${prId} 的 Pull Request。`, `Pull Request #${prId} not found.`) },
+      ],
     };
   }
   if (pr.status !== 'open') {
@@ -181,7 +248,15 @@ export function mergePullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'warning', text: `PR #${pr.id} 当前状态为 ${pr.status}，无法重复合并。` }],
+      output: [
+        {
+          type: 'warning',
+          text: L(
+            `PR #${pr.id} 当前状态为 ${pr.status}，无法重复合并。`,
+            `PR #${pr.id} is already ${pr.status}.`,
+          ),
+        },
+      ],
     };
   }
 
@@ -192,7 +267,9 @@ export function mergePullRequest(
       nextState: state,
       success: false,
       events: [],
-      output: [{ type: 'error', text: 'PR 关联的远程分支已不存在。' }],
+      output: [
+        { type: 'error', text: L('PR 关联的远程分支已不存在。', 'Remote branches for this PR no longer exist.') },
+      ],
     };
   }
 
@@ -226,7 +303,10 @@ export function mergePullRequest(
         output: [
           {
             type: 'error',
-            text: `PR #${pr.id} 存在合并冲突 (${Object.keys(conflicts).join(', ')})，请先在本地拉取 ${pr.targetBranch} 解决冲突后再推送。`,
+            text: L(
+              `PR #${pr.id} 存在合并冲突 (${Object.keys(conflicts).join(', ')})，请先在本地解决冲突后再推送。`,
+              `PR #${pr.id} has merge conflicts (${Object.keys(conflicts).join(', ')}). Resolve locally first.`,
+            ),
           },
         ],
       };
@@ -237,8 +317,7 @@ export function mergePullRequest(
     nextSeq = allocated.nextSeq;
 
     const msg =
-      customMessage?.trim() ||
-      `Merge pull request #${pr.id} from ${pr.sourceBranch}`;
+      customMessage?.trim() || `Merge pull request #${pr.id} from ${pr.sourceBranch}`;
     nextCommits[mergeId] = createCommitNode({
       id: mergeId,
       message: msg,
@@ -249,7 +328,10 @@ export function mergePullRequest(
     });
     finalTipId = mergeId;
     createdIds.push(mergeId);
-    strategyDesc = `Merge Commit（保留分支完整历史，生成双父节点合并提交 ${mergeId}）`;
+    strategyDesc = L(
+      `Merge Commit（保留分支完整历史，生成双父节点合并提交 ${mergeId}）`,
+      `Merge Commit (preserved full branch history with 2-parent merge commit ${mergeId})`,
+    );
   } else if (strategy === 'squash') {
     const { mergedTree, conflicts } = threeWayMerge(
       lcaTree,
@@ -266,7 +348,10 @@ export function mergePullRequest(
         output: [
           {
             type: 'error',
-            text: `PR #${pr.id} 无法 Squash 合并：存在冲突 (${Object.keys(conflicts).join(', ')})。`,
+            text: L(
+              `PR #${pr.id} 无法 Squash 合并：存在冲突 (${Object.keys(conflicts).join(', ')})。`,
+              `PR #${pr.id} cannot squash-merge due to conflicts (${Object.keys(conflicts).join(', ')}).`,
+            ),
           },
         ],
       };
@@ -288,9 +373,11 @@ export function mergePullRequest(
     });
     finalTipId = sqId;
     createdIds.push(sqId);
-    strategyDesc = `Squash and Merge（将 ${prCommits.length} 个提交压缩为单个提交 ${sqId} 追加到 ${pr.targetBranch}）`;
+    strategyDesc = L(
+      `Squash and Merge（将 ${prCommits.length} 个提交压缩为单个提交 ${sqId} 追加到 ${pr.targetBranch}）`,
+      `Squash and Merge (combined ${prCommits.length} commit(s) into single commit ${sqId} on ${pr.targetBranch})`,
+    );
   } else {
-    // Rebase and merge: replay each PR commit linearly onto targetTip
     let currOnto = targetTip;
     for (const orig of prCommits) {
       const parentTree =
@@ -313,7 +400,10 @@ export function mergePullRequest(
           output: [
             {
               type: 'error',
-              text: `PR #${pr.id} 无法 Rebase 合并：重放 ${orig.id} 时产生冲突。`,
+              text: L(
+                `PR #${pr.id} 无法 Rebase 合并：重放 ${orig.id} 时产生冲突。`,
+                `PR #${pr.id} cannot rebase-merge due to conflict replaying ${orig.id}.`,
+              ),
             },
           ],
         };
@@ -333,7 +423,10 @@ export function mergePullRequest(
       createdIds.push(newId);
     }
     finalTipId = currOnto;
-    strategyDesc = `Rebase and Merge（将 PR 提交线性重放到 ${pr.targetBranch} 上：${createdIds.join(' -> ')}）`;
+    strategyDesc = L(
+      `Rebase and Merge（将 PR 提交线性重放到 ${pr.targetBranch} 上：${createdIds.join(' -> ')}）`,
+      `Rebase and Merge (replayed PR commits linearly onto ${pr.targetBranch}: ${createdIds.join(' -> ')})`,
+    );
   }
 
   const nextPrs = prs.map((p) =>
@@ -367,16 +460,28 @@ export function mergePullRequest(
     events: [
       {
         type: 'PR_MERGE',
-        summary: `通过 ${strategy.toUpperCase()} 策略合并了 PR #${pr.id} -> ${pr.targetBranch}`,
+        summary: L(
+          `通过 ${strategy.toUpperCase()} 策略合并了 PR #${pr.id} -> ${pr.targetBranch}`,
+          `Merged PR #${pr.id} -> ${pr.targetBranch} via ${strategy.toUpperCase()}`,
+        ),
         affectedCommitIds: createdIds,
       },
     ],
     output: [
-      { type: 'success', text: `✔ GitHub PR #${pr.id} 已成功合并至 ${pr.targetBranch}！` },
-      { type: 'info', text: `合并策略：${strategyDesc}` },
+      {
+        type: 'success',
+        text: L(
+          `✔ GitHub PR #${pr.id} 已成功合并至 ${pr.targetBranch}！`,
+          `✔ GitHub PR #${pr.id} merged into ${pr.targetBranch}!`,
+        ),
+      },
+      { type: 'info', text: L(`合并策略：${strategyDesc}`, `Strategy: ${strategyDesc}`) },
       {
         type: 'hint',
-        text: `提示：远端 ${pr.targetBranch} 已更新至 ${finalTipId}，可切回本地 ${pr.targetBranch} 并执行 \`git pull origin ${pr.targetBranch}\` 同步到本地。`,
+        text: L(
+          `提示：远端 ${pr.targetBranch} 已更新至 ${finalTipId}，可切回本地 ${pr.targetBranch} 并执行 \`git pull origin ${pr.targetBranch}\` 同步到本地。`,
+          `Tip: Remote ${pr.targetBranch} is now at ${finalTipId}. Switch to local ${pr.targetBranch} and run \`git pull origin ${pr.targetBranch}\` to sync.`,
+        ),
       },
     ],
   };
