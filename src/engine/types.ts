@@ -10,6 +10,7 @@ export interface CommitNode {
   timestamp: number;
   author: 'You' | 'Teammate';
   rebasedFrom?: CommitId;
+  squashedFrom?: CommitId[];
 }
 
 export type HeadRef =
@@ -43,12 +44,73 @@ export interface RebaseState {
   conflicts: Record<string, ConflictEntry>;
 }
 
+export interface CherryPickState {
+  sourceCommitId: CommitId;
+  remainingCommitIds: CommitId[];
+  conflicts: Record<string, ConflictEntry>;
+}
+
+export interface RevertState {
+  targetCommitId: CommitId;
+  conflicts: Record<string, ConflictEntry>;
+}
+
+export interface StashEntry {
+  id: string;
+  message: string;
+  branch: string;
+  headCommitId: CommitId | null;
+  workingDir: FileMap;
+  stagingArea: FileMap;
+  timestamp: number;
+}
+
+export interface ReflogEntry {
+  commitId: CommitId;
+  action: string;
+  message: string;
+  branchRef: string | null;
+  timestamp: number;
+}
+
+export type RebaseAction = 'pick' | 'squash' | 'fixup' | 'drop';
+
+export interface RebasePlanEntry {
+  commitId: CommitId;
+  action: RebaseAction;
+  message: string;
+}
+
+export interface InteractiveRebaseSession {
+  ontoRef: string;
+  ontoCommitId: CommitId;
+  originalBranch: string;
+  originalHeadId: CommitId;
+  entries: RebasePlanEntry[];
+}
+
+export type PrMergeStrategy = 'merge' | 'squash' | 'rebase';
+
+export interface PullRequestItem {
+  id: number;
+  title: string;
+  description: string;
+  sourceBranch: string;
+  targetBranch: string;
+  status: 'open' | 'merged' | 'closed';
+  author: 'You' | 'Teammate';
+  mergedStrategy?: PrMergeStrategy;
+  mergedCommitId?: CommitId;
+}
+
 export interface RemoteRepoState {
   name: string;
   url: string;
   commits: Record<CommitId, CommitNode>;
   branches: Record<string, CommitId>;
   defaultBranch: string;
+  pullRequests?: PullRequestItem[];
+  nextPrNumber?: number;
 }
 
 export interface GitRepoState {
@@ -63,6 +125,10 @@ export interface GitRepoState {
   remoteRepo: RemoteRepoState | null;
   mergeState: MergeState | null;
   rebaseState: RebaseState | null;
+  cherryPickState?: CherryPickState | null;
+  revertState?: RevertState | null;
+  stashes?: StashEntry[];
+  reflog?: ReflogEntry[];
   nextCommitSeq: number;
 }
 
@@ -100,6 +166,17 @@ export type EngineEventType =
   | 'REBASE'
   | 'REBASE_CONFLICT'
   | 'REBASE_ABORT'
+  | 'REBASE_SQUASH'
+  | 'CHERRY_PICK'
+  | 'CHERRY_PICK_CONFLICT'
+  | 'RESET'
+  | 'REVERT'
+  | 'REVERT_CONFLICT'
+  | 'STASH_PUSH'
+  | 'STASH_POP'
+  | 'REFLOG'
+  | 'PR_CREATE'
+  | 'PR_MERGE'
   | 'REMOTE_ADD'
   | 'FETCH'
   | 'PULL'
@@ -122,6 +199,8 @@ export interface CommandResult {
   requestHint?: boolean;
   requestUndo?: boolean;
   requestReset?: boolean;
+  openInteractiveRebase?: InteractiveRebaseSession;
+  openPullRequestModal?: boolean;
 }
 
 export interface FileChangeItem {

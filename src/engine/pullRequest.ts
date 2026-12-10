@@ -1,0 +1,383 @@
+import { findLCA, getCommitRange, isAncestor } from './dag';
+import { threeWayMerge } from './diff';
+import { createCommitNode, generateRebasedCommitId } from './hash';
+import type {
+  CommandResult,
+  CommitId,
+  CommitNode,
+  GitRepoState,
+  PrMergeStrategy,
+  PullRequestItem,
+  RemoteRepoState,
+} from './types';
+
+function nextRemoteCommitId(remote: RemoteRepoState, localSeq: number): { id: CommitId; nextSeq: number } {
+  let seq = localSeq;
+  while (remote.commits[`c${seq}`]) {
+    seq++;
+  }
+  return { id: `c${seq}`, nextSeq: seq + 1 };
+}
+
+export function createPullRequest(
+  state: GitRepoState,
+  params: {
+    sourceBranch: string;
+    targetBranch: string;
+    title: string;
+    description?: string;
+  },
+): CommandResult {
+  if (!state.remoteRepo || Object.keys(state.remotes).length === 0) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [
+        { type: 'error', text: '无法创建 Pull Request：尚未关联远程 GitHub 仓库。' },
+      ],
+    };
+  }
+
+  const remote = state.remoteRepo;
+  const { sourceBranch, targetBranch, title, description = '' } = params;
+
+  if (!sourceBranch || !targetBranch) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: '请选择源分支（head）与目标分支（base）。' }],
+    };
+  }
+
+  if (sourceBranch === targetBranch) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: '源分支与目标分支不能相同。' }],
+    };
+  }
+
+  const sourceTip = remote.branches[sourceBranch];
+  const targetTip = remote.branches[targetBranch];
+
+  if (!sourceTip) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [
+        { type: 'error', text: `远程仓库中不存在分支 '${sourceBranch}'。` },
+        { type: 'hint', text: `提示：请先执行 \`git push -u origin ${sourceBranch}\` 将分支推送到 GitHub。` },
+      ],
+    };
+  }
+
+  if (!targetTip) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: `远程仓库中不存在目标分支 '${targetBranch}'。` }],
+    };
+  }
+
+  if (sourceTip === targetTip || isAncestor(remote.commits, sourceTip, targetTip)) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [
+        {
+          type: 'warning',
+          text: `分支 '${sourceBranch}' 相比 '${targetBranch}' 没有需要合并的新提交。`,
+        },
+      ],
+    };
+  }
+
+  const existingPRs = remote.pullRequests ?? [];
+  const duplicateOpen = existingPRs.find(
+    (p) => p.status === 'open' && p.sourceBranch === sourceBranch && p.targetBranch === targetBranch,
+  );
+  if (duplicateOpen) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [
+        {
+          type: 'warning',
+          text: `已存在进行中的 PR #${duplicateOpen.id} (${sourceBranch} -> ${targetBranch})，可直接合并它。`,
+        },
+      ],
+    };
+  }
+
+  const nextId = remote.nextPrNumber ?? existingPRs.length + 1;
+  const newPr: PullRequestItem = {
+    id: nextId,
+    title: title.trim() || `Merge ${sourceBranch} into ${targetBranch}`,
+    description: description.trim(),
+    sourceBranch,
+    targetBranch,
+    status: 'open',
+    author: 'You',
+  };
+
+  const nextRemote: RemoteRepoState = {
+    ...remote,
+    pullRequests: [newPr, ...existingPRs],
+    nextPrNumber: nextId + 1,
+  };
+
+  return {
+    nextState: { ...state, remoteRepo: nextRemote },
+    success: true,
+    events: [{ type: 'PR_CREATE', summary: `在 GitHub 创建了 PR #${newPr.id}: ${newPr.title}` }],
+    output: [
+      {
+        type: 'success',
+        text: `已创建 GitHub Pull Request #${newPr.id}: "${newPr.title}" (${sourceBranch} -> ${targetBranch})`,
+      },
+      {
+        type: 'hint',
+        text: '提示：可在右侧 GitHub PR 面板选择 Merge Commit / Squash / Rebase 三种策略之一完成合并，或在终端运行 `gh pr merge 1 --merge|--squash|--rebase`。',
+      },
+    ],
+  };
+}
+
+export function mergePullRequest(
+  state: GitRepoState,
+  prId: number,
+  strategy: PrMergeStrategy,
+  customMessage?: string,
+): CommandResult {
+  if (!state.remoteRepo) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: '没有关联的远程 GitHub 仓库。' }],
+    };
+  }
+
+  const remote = state.remoteRepo;
+  const prs = remote.pullRequests ?? [];
+  const pr = prs.find((p) => p.id === prId);
+  if (!pr) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: `未找到编号为 #${prId} 的 Pull Request。` }],
+    };
+  }
+  if (pr.status !== 'open') {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'warning', text: `PR #${pr.id} 当前状态为 ${pr.status}，无法重复合并。` }],
+    };
+  }
+
+  const sourceTip = remote.branches[pr.sourceBranch];
+  const targetTip = remote.branches[pr.targetBranch];
+  if (!sourceTip || !targetTip) {
+    return {
+      nextState: state,
+      success: false,
+      events: [],
+      output: [{ type: 'error', text: 'PR 关联的远程分支已不存在。' }],
+    };
+  }
+
+  const lcaId = findLCA(remote.commits, targetTip, sourceTip);
+  const lcaTree = lcaId && remote.commits[lcaId] ? remote.commits[lcaId].tree : {};
+  const targetTree = remote.commits[targetTip].tree;
+  const sourceTree = remote.commits[sourceTip].tree;
+  const prCommits = getCommitRange(remote.commits, lcaId, sourceTip).filter(
+    (c) => c.parentIds.length <= 1,
+  );
+
+  const nextCommits: Record<CommitId, CommitNode> = { ...remote.commits };
+  let nextSeq = state.nextCommitSeq;
+  let finalTipId: CommitId = targetTip;
+  const createdIds: CommitId[] = [];
+  let strategyDesc = '';
+
+  if (strategy === 'merge') {
+    const { mergedTree, conflicts } = threeWayMerge(
+      lcaTree,
+      targetTree,
+      sourceTree,
+      pr.targetBranch,
+      pr.sourceBranch,
+    );
+    if (Object.keys(conflicts).length > 0) {
+      return {
+        nextState: state,
+        success: false,
+        events: [],
+        output: [
+          {
+            type: 'error',
+            text: `PR #${pr.id} 存在合并冲突 (${Object.keys(conflicts).join(', ')})，请先在本地拉取 ${pr.targetBranch} 解决冲突后再推送。`,
+          },
+        ],
+      };
+    }
+
+    const allocated = nextRemoteCommitId(remote, nextSeq);
+    const mergeId = allocated.id;
+    nextSeq = allocated.nextSeq;
+
+    const msg =
+      customMessage?.trim() ||
+      `Merge pull request #${pr.id} from ${pr.sourceBranch}`;
+    nextCommits[mergeId] = createCommitNode({
+      id: mergeId,
+      message: msg,
+      parentIds: [targetTip, sourceTip],
+      tree: mergedTree,
+      timestamp: nextSeq,
+      author: 'You',
+    });
+    finalTipId = mergeId;
+    createdIds.push(mergeId);
+    strategyDesc = `Merge Commit（保留分支完整历史，生成双父节点合并提交 ${mergeId}）`;
+  } else if (strategy === 'squash') {
+    const { mergedTree, conflicts } = threeWayMerge(
+      lcaTree,
+      targetTree,
+      sourceTree,
+      pr.targetBranch,
+      pr.sourceBranch,
+    );
+    if (Object.keys(conflicts).length > 0) {
+      return {
+        nextState: state,
+        success: false,
+        events: [],
+        output: [
+          {
+            type: 'error',
+            text: `PR #${pr.id} 无法 Squash 合并：存在冲突 (${Object.keys(conflicts).join(', ')})。`,
+          },
+        ],
+      };
+    }
+
+    const allocated = nextRemoteCommitId(remote, nextSeq);
+    const sqId = allocated.id;
+    nextSeq = allocated.nextSeq;
+
+    const msg = customMessage?.trim() || `${pr.title} (#${pr.id})`;
+    nextCommits[sqId] = createCommitNode({
+      id: sqId,
+      message: msg,
+      parentIds: [targetTip],
+      tree: mergedTree,
+      timestamp: nextSeq,
+      author: 'You',
+      squashedFrom: prCommits.map((c) => c.id),
+    });
+    finalTipId = sqId;
+    createdIds.push(sqId);
+    strategyDesc = `Squash and Merge（将 ${prCommits.length} 个提交压缩为单个提交 ${sqId} 追加到 ${pr.targetBranch}）`;
+  } else {
+    // Rebase and merge: replay each PR commit linearly onto targetTip
+    let currOnto = targetTip;
+    for (const orig of prCommits) {
+      const parentTree =
+        orig.parentIds[0] && nextCommits[orig.parentIds[0]]
+          ? nextCommits[orig.parentIds[0]].tree
+          : {};
+      const ontoTree = nextCommits[currOnto].tree;
+      const { mergedTree, conflicts } = threeWayMerge(
+        parentTree,
+        ontoTree,
+        orig.tree,
+        pr.targetBranch,
+        orig.id,
+      );
+      if (Object.keys(conflicts).length > 0) {
+        return {
+          nextState: state,
+          success: false,
+          events: [],
+          output: [
+            {
+              type: 'error',
+              text: `PR #${pr.id} 无法 Rebase 合并：重放 ${orig.id} 时产生冲突。`,
+            },
+          ],
+        };
+      }
+      const newId = generateRebasedCommitId(orig.id, nextCommits);
+      nextSeq++;
+      nextCommits[newId] = createCommitNode({
+        id: newId,
+        message: orig.message,
+        parentIds: [currOnto],
+        tree: mergedTree,
+        timestamp: nextSeq,
+        author: orig.author,
+        rebasedFrom: orig.id,
+      });
+      currOnto = newId;
+      createdIds.push(newId);
+    }
+    finalTipId = currOnto;
+    strategyDesc = `Rebase and Merge（将 PR 提交线性重放到 ${pr.targetBranch} 上：${createdIds.join(' -> ')}）`;
+  }
+
+  const nextPrs = prs.map((p) =>
+    p.id === pr.id
+      ? {
+          ...p,
+          status: 'merged' as const,
+          mergedStrategy: strategy,
+          mergedCommitId: finalTipId,
+        }
+      : p,
+  );
+
+  const nextRemote: RemoteRepoState = {
+    ...remote,
+    commits: nextCommits,
+    branches: {
+      ...remote.branches,
+      [pr.targetBranch]: finalTipId,
+    },
+    pullRequests: nextPrs,
+  };
+
+  return {
+    nextState: {
+      ...state,
+      remoteRepo: nextRemote,
+      nextCommitSeq: nextSeq,
+    },
+    success: true,
+    events: [
+      {
+        type: 'PR_MERGE',
+        summary: `通过 ${strategy.toUpperCase()} 策略合并了 PR #${pr.id} -> ${pr.targetBranch}`,
+        affectedCommitIds: createdIds,
+      },
+    ],
+    output: [
+      { type: 'success', text: `✔ GitHub PR #${pr.id} 已成功合并至 ${pr.targetBranch}！` },
+      { type: 'info', text: `合并策略：${strategyDesc}` },
+      {
+        type: 'hint',
+        text: `提示：远端 ${pr.targetBranch} 已更新至 ${finalTipId}，可切回本地 ${pr.targetBranch} 并执行 \`git pull origin ${pr.targetBranch}\` 同步到本地。`,
+      },
+    ],
+  };
+}

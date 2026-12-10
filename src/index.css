@@ -5,11 +5,14 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     margin: 0;
+    overscroll-behavior: none;
   }
 
   body {
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    -webkit-tap-highlight-color: transparent;
   }
 
   code,
@@ -29,6 +32,19 @@
   background-color: #09131d;
   background-image: radial-gradient(rgba(16, 185, 129, 0.14) 1px, transparent 1px);
   background-size: 20px 20px;
+}
+
+.touch-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 /* Smooth SVG DAG animations */
@@ -63,8 +79,8 @@
 
 /* Subtle dark custom scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {

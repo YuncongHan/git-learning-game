@@ -3,18 +3,24 @@ import {
   applyDirectFileDelete,
   applyDirectFileEdit,
   executeCommand,
+  executeInteractiveRebasePlan,
 } from '../engine/gitEngine';
+import { createPullRequest, mergePullRequest } from '../engine/pullRequest';
 import type {
   CommitId,
   EngineEvent,
   GitRepoState,
+  InteractiveRebaseSession,
+  PrMergeStrategy,
+  RebasePlanEntry,
   TerminalLine,
   TerminalOutputLine,
 } from '../engine/types';
 import { CAMPAIGN_LEVELS, getLevelById } from '../levels';
 import type { LevelDefinition } from '../levels';
 
-const STORAGE_KEY = 'gitcraft_completed_levels_v1';
+const STORAGE_COMPLETED_KEY = 'gitcraft_completed_levels_v1';
+const STORAGE_CURRENT_LEVEL_KEY = 'gitcraft_current_level_v1';
 
 let lineCounter = 1;
 function toTerminalLines(items: TerminalOutputLine[]): TerminalLine[] {
@@ -36,12 +42,23 @@ function makeWelcomeLines(level: LevelDefinition): TerminalLine[] {
 
 function loadCompletedLevels(): number[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_COMPLETED_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'number') : [];
   } catch {
     return [];
+  }
+}
+
+function loadInitialLevelId(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_CURRENT_LEVEL_KEY);
+    if (!raw) return 1;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 12 ? parsed : 1;
+  } catch {
+    return 1;
   }
 }
 
@@ -52,7 +69,7 @@ export interface GoalStatus {
 }
 
 export function useGameState() {
-  const [currentLevelId, setCurrentLevelId] = useState<number>(1);
+  const [currentLevelId, setCurrentLevelId] = useState<number>(loadInitialLevelId);
   const [completedLevels, setCompletedLevels] = useState<number[]>(loadCompletedLevels);
 
   const currentLevel = useMemo(() => getLevelById(currentLevelId), [currentLevelId]);
@@ -66,6 +83,9 @@ export function useGameState() {
   const [lastEvent, setLastEvent] = useState<EngineEvent | null>(null);
   const [highlightedCommitIds, setHighlightedCommitIds] = useState<CommitId[]>([]);
   const [showHints, setShowHints] = useState<boolean>(false);
+  const [interactiveRebaseSession, setInteractiveRebaseSession] =
+    useState<InteractiveRebaseSession | null>(null);
+  const [prModalOpen, setPrModalOpen] = useState<boolean>(false);
 
   const goalStatuses: GoalStatus[] = useMemo(
     () =>
@@ -83,11 +103,19 @@ export function useGameState() {
   );
 
   useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CURRENT_LEVEL_KEY, String(currentLevelId));
+    } catch {
+      // ignore
+    }
+  }, [currentLevelId]);
+
+  useEffect(() => {
     if (isLevelCompleted && !completedLevels.includes(currentLevel.id)) {
-      const next = [...completedLevels, currentLevel.id];
+      const next = [...completedLevels, currentLevel.id].sort((a, b) => a - b);
       setCompletedLevels(next);
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        localStorage.setItem(STORAGE_COMPLETED_KEY, JSON.stringify(next));
       } catch {
         // Ignore storage quota errors
       }
@@ -104,20 +132,38 @@ export function useGameState() {
     setLastEvent(null);
     setHighlightedCommitIds([]);
     setShowHints(false);
+    setInteractiveRebaseSession(null);
+    setPrModalOpen(false);
   }, []);
 
   const resetLevel = useCallback(() => {
     setRepoState(currentLevel.initialState());
     setUndoStack([]);
+    setCommandHistory([]);
     setTerminalLines(
       toTerminalLines([
         { type: 'warning', text: '--- 关卡已重置 ---' },
-        { type: 'info', text: currentLevel.isSandbox ? currentLevel.title : `第 ${currentLevel.id} 关：${currentLevel.title}` },
+        {
+          type: 'info',
+          text: currentLevel.isSandbox
+            ? currentLevel.title
+            : `第 ${currentLevel.id} 关：${currentLevel.title}`,
+        },
       ]),
     );
     setLastEvent(null);
     setHighlightedCommitIds([]);
+    setInteractiveRebaseSession(null);
   }, [currentLevel]);
+
+  const resetAllProgress = useCallback(() => {
+    setCompletedLevels([]);
+    try {
+      localStorage.removeItem(STORAGE_COMPLETED_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const undo = useCallback(() => {
     setUndoStack((prevStack) => {
@@ -178,6 +224,13 @@ export function useGameState() {
         return;
       }
 
+      if (result.openInteractiveRebase) {
+        setInteractiveRebaseSession(result.openInteractiveRebase);
+      }
+      if (result.openPullRequestModal) {
+        setPrModalOpen(true);
+      }
+
       if (result.nextState !== repoState) {
         setUndoStack((prev) => [...prev.slice(-39), repoState]);
         setRepoState(result.nextState);
@@ -195,6 +248,70 @@ export function useGameState() {
       ]);
     },
     [repoState, currentLevel.hints, undo, resetLevel],
+  );
+
+  const confirmInteractiveRebase = useCallback(
+    (entries: RebasePlanEntry[]) => {
+      if (!interactiveRebaseSession) return;
+      const res = executeInteractiveRebasePlan(repoState, interactiveRebaseSession, entries);
+      if (res.success && res.nextState !== repoState) {
+        setUndoStack((prev) => [...prev.slice(-39), repoState]);
+        setRepoState(res.nextState);
+        const ev = res.events[res.events.length - 1] ?? null;
+        if (ev) {
+          setLastEvent(ev);
+          setHighlightedCommitIds(ev.affectedCommitIds ?? []);
+        }
+        setInteractiveRebaseSession(null);
+      }
+      setTerminalLines((prev) => [
+        ...prev,
+        ...toTerminalLines([{ type: 'muted', text: '[交互式变基执行]' }, ...res.output]),
+      ]);
+    },
+    [interactiveRebaseSession, repoState],
+  );
+
+  const handleCreatePullRequest = useCallback(
+    (params: {
+      sourceBranch: string;
+      targetBranch: string;
+      title: string;
+      description: string;
+    }) => {
+      const res = createPullRequest(repoState, params);
+      if (res.success) {
+        setUndoStack((prev) => [...prev.slice(-39), repoState]);
+        setRepoState(res.nextState);
+        const ev = res.events[0] ?? null;
+        if (ev) setLastEvent(ev);
+      }
+      setTerminalLines((prev) => [
+        ...prev,
+        ...toTerminalLines([{ type: 'muted', text: '[GitHub PR 操作]' }, ...res.output]),
+      ]);
+    },
+    [repoState],
+  );
+
+  const handleMergePullRequest = useCallback(
+    (prId: number, strategy: PrMergeStrategy, customMessage?: string) => {
+      const res = mergePullRequest(repoState, prId, strategy, customMessage);
+      if (res.success) {
+        setUndoStack((prev) => [...prev.slice(-39), repoState]);
+        setRepoState(res.nextState);
+        const ev = res.events[0] ?? null;
+        if (ev) {
+          setLastEvent(ev);
+          setHighlightedCommitIds(ev.affectedCommitIds ?? []);
+        }
+      }
+      setTerminalLines((prev) => [
+        ...prev,
+        ...toTerminalLines([{ type: 'muted', text: `[GitHub PR 合并 · ${strategy}]` }, ...res.output]),
+      ]);
+    },
+    [repoState],
   );
 
   const editWorkingFile = useCallback(
@@ -233,7 +350,7 @@ export function useGameState() {
     if (currentLevel.isSandbox) return null;
     const idx = CAMPAIGN_LEVELS.findIndex((l) => l.id === currentLevel.id);
     if (idx === -1) return null;
-    return idx + 1 < CAMPAIGN_LEVELS.length ? CAMPAIGN_LEVELS[idx + 1].id : 0; // 0 = sandbox
+    return idx + 1 < CAMPAIGN_LEVELS.length ? CAMPAIGN_LEVELS[idx + 1].id : 0;
   }, [currentLevel]);
 
   return {
@@ -250,9 +367,17 @@ export function useGameState() {
     highlightedCommitIds,
     showHints,
     setShowHints,
+    interactiveRebaseSession,
+    setInteractiveRebaseSession,
+    confirmInteractiveRebase,
+    prModalOpen,
+    setPrModalOpen,
+    handleCreatePullRequest,
+    handleMergePullRequest,
     nextCampaignLevelId,
     selectLevel,
     resetLevel,
+    resetAllProgress,
     undo,
     clearTerminal,
     runCommand,

@@ -189,7 +189,12 @@ export function performFetch(
   const addedCommitIds: CommitId[] = [];
   for (const [id, node] of Object.entries(remoteRepo.commits)) {
     if (!nextCommits[id]) {
-      nextCommits[id] = { ...node, tree: { ...node.tree }, parentIds: [...node.parentIds] };
+      nextCommits[id] = {
+        ...node,
+        tree: { ...node.tree },
+        parentIds: [...node.parentIds],
+        ...(node.squashedFrom ? { squashedFrom: [...node.squashedFrom] } : {}),
+      };
       addedCommitIds.push(id);
     }
   }

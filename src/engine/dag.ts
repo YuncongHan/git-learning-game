@@ -1,4 +1,4 @@
-import type { CommitId, CommitNode, FileMap, GitRepoState } from './types';
+import type { CommitId, CommitNode, FileMap, GitRepoState, ReflogEntry } from './types';
 
 export function cloneFileMap(files: FileMap): FileMap {
   return { ...files };
@@ -34,11 +34,45 @@ export function getCurrentBranchName(state: GitRepoState): string | null {
 }
 
 /**
- * Resolve a ref expression like HEAD, HEAD~1, HEAD^, main, origin/main, c2, or short hash prefix.
+ * Append a new entry at the head (HEAD@{0}) of the reflog list.
+ */
+export function appendReflog(
+  state: GitRepoState,
+  commitId: CommitId | null,
+  action: string,
+  message: string,
+  branchRefOverride?: string | null,
+): ReflogEntry[] {
+  const prev = state.reflog ?? [];
+  if (!commitId) return prev;
+  const entry: ReflogEntry = {
+    commitId,
+    action,
+    message,
+    branchRef:
+      branchRefOverride !== undefined ? branchRefOverride : getCurrentBranchName(state),
+    timestamp: (prev[0]?.timestamp ?? state.nextCommitSeq) + 1,
+  };
+  return [entry, ...prev].slice(0, 60);
+}
+
+/**
+ * Resolve a ref expression like HEAD, HEAD@{1}, HEAD~1, HEAD^, main, origin/main, c2, or short hash prefix.
  */
 export function resolveRef(state: GitRepoState, refExpr: string): CommitId | null {
   const trimmed = refExpr.trim();
   if (!trimmed) return null;
+
+  // Support reflog selector: HEAD@{n}
+  const reflogMatch = trimmed.match(/^HEAD@\{(\d+)\}$/i);
+  if (reflogMatch) {
+    const idx = Number(reflogMatch[1]);
+    const list = state.reflog ?? [];
+    if (idx >= 0 && idx < list.length) {
+      return list[idx].commitId;
+    }
+    return idx === 0 ? resolveHeadCommitId(state) : null;
+  }
 
   // Support simple ancestor suffixes: <base>~<n> or <base>^
   const tildeMatch = trimmed.match(/^(.+?)~(\d+)$/);
@@ -186,7 +220,6 @@ export function getCommitRange(
     }
   }
 
-  // Topological sort (Kahn's algorithm) among selectedIds
   const selectedSet = new Set(selectedIds);
   const inDegree = new Map<CommitId, number>();
   const childrenMap = new Map<CommitId, CommitId[]>();

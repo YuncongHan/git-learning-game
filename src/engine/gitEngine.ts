@@ -1,6 +1,7 @@
 import { suggestGitSubcommand } from './autocomplete';
 import { parseCommandLine } from './commandParser';
 import {
+  appendReflog,
   cloneFileMap,
   findLCA,
   getAheadBehind,
@@ -21,6 +22,7 @@ import {
   threeWayMerge,
 } from './diff';
 import { createCommitNode, generateRebasedCommitId } from './hash';
+import { createPullRequest, mergePullRequest } from './pullRequest';
 import { handlePushCommand, handleRemoteCommand, performFetch } from './remoteSync';
 import type {
   CommandResult,
@@ -29,7 +31,11 @@ import type {
   EngineEvent,
   FileMap,
   GitRepoState,
+  InteractiveRebaseSession,
+  PrMergeStrategy,
+  RebasePlanEntry,
   RebaseState,
+  StashEntry,
   TerminalOutputLine,
 } from './types';
 
@@ -41,10 +47,7 @@ function ok(
   return { nextState, output, success: true, events };
 }
 
-function fail(
-  state: GitRepoState,
-  output: TerminalOutputLine[],
-): CommandResult {
+function fail(state: GitRepoState, output: TerminalOutputLine[]): CommandResult {
   return { nextState: state, output, success: false, events: [] };
 }
 
@@ -58,6 +61,12 @@ function requireInit(state: GitRepoState): CommandResult | null {
   return null;
 }
 
+function hasActiveMultiStepOp(state: GitRepoState): boolean {
+  return Boolean(
+    state.mergeState || state.rebaseState || state.cherryPickState || state.revertState,
+  );
+}
+
 function isValidBranchName(name: string): boolean {
   if (!name || name.startsWith('-') || name.startsWith('/') || name.endsWith('/')) return false;
   if (name === 'HEAD' || name.includes('..') || /\s/.test(name)) return false;
@@ -65,7 +74,7 @@ function isValidBranchName(name: string): boolean {
 }
 
 /**
- * Direct file edit helper invoked by the UI (e.g., Workspace Editor or Conflict Resolver Modal).
+ * Direct file edit helper invoked by the UI (Workspace Editor or Conflict Resolver Modal).
  */
 export function applyDirectFileEdit(
   state: GitRepoState,
@@ -82,13 +91,20 @@ export function applyDirectFileEdit(
   const nextState: GitRepoState = { ...state, workingDir: nextWorkingDir };
 
   if (isConflictResolution) {
+    const nextAction = state.rebaseState
+      ? `git rebase --continue`
+      : state.cherryPickState
+        ? `git cherry-pick --continue`
+        : state.revertState
+          ? `git revert --continue`
+          : `git commit -m "resolve conflict"`;
     return ok(
       nextState,
       [
         { type: 'success', text: `已更新冲突文件 "${trimmedPath}" 的内容。` },
         {
           type: 'hint',
-          text: `下一步：请执行 \`git add ${trimmedPath}\` 标记冲突已解决，然后执行 \`git commit -m "resolve conflict"\` 完成提交。`,
+          text: `下一步：请执行 \`git add ${trimmedPath}\` 标记冲突已解决，然后执行 \`${nextAction}\` 完成操作。`,
         },
       ],
       [{ type: 'CONFLICT_RESOLVE', summary: `编辑解决了冲突文件 ${trimmedPath}` }],
@@ -112,6 +128,171 @@ export function applyDirectFileDelete(state: GitRepoState, path: string): Comman
     { ...state, workingDir: nextWorkingDir },
     [{ type: 'info', text: `已从工作区删除文件 "${path}"。` }],
     [{ type: 'FILE_EDIT', summary: `删除了工作区文件 ${path}` }],
+  );
+}
+
+/**
+ * Execute an Interactive Rebase / Squash plan (invoked either by UI Modal or `git rebase --squash`).
+ */
+export function executeInteractiveRebasePlan(
+  state: GitRepoState,
+  session: InteractiveRebaseSession,
+  planEntries: RebasePlanEntry[],
+): CommandResult {
+  const kept = planEntries.filter((e) => e.action !== 'drop');
+  if (kept.length === 0) {
+    // Dropped everything -> branch moves directly to ontoCommitId
+    const ontoNode = state.commits[session.ontoCommitId];
+    const nextBranches = { ...state.branches, [session.originalBranch]: session.ontoCommitId };
+    const nextState: GitRepoState = {
+      ...state,
+      branches: nextBranches,
+      head: { type: 'branch', ref: session.originalBranch },
+      workingDir: cloneFileMap(ontoNode.tree),
+      stagingArea: cloneFileMap(ontoNode.tree),
+      reflog: appendReflog(
+        state,
+        session.ontoCommitId,
+        'rebase -i',
+        `rebase (finish): dropped all commits onto ${session.ontoCommitId}`,
+        session.originalBranch,
+      ),
+    };
+    return ok(
+      nextState,
+      [{ type: 'success', text: `变基完成：已丢弃所选提交，${session.originalBranch} 现指向 ${session.ontoCommitId}。` }],
+      [{ type: 'REBASE_SQUASH', summary: `变基清理分支 ${session.originalBranch}`, affectedCommitIds: [session.ontoCommitId] }],
+    );
+  }
+
+  if (kept[0].action === 'squash' || kept[0].action === 'fixup') {
+    return fail(state, [
+      { type: 'error', text: 'error: 第一个保留的提交不能设为 squash 或 fixup，必须为 pick！' },
+    ]);
+  }
+
+  // Group into pick + subsequent squash/fixup buckets
+  const groups: RebasePlanEntry[][] = [];
+  for (const entry of kept) {
+    if (entry.action === 'pick') {
+      groups.push([entry]);
+    } else {
+      groups[groups.length - 1].push(entry);
+    }
+  }
+
+  const nextCommits: Record<CommitId, CommitNode> = { ...state.commits };
+  let currOntoId = session.ontoCommitId;
+  let currSeq = state.nextCommitSeq;
+  const createdIds: CommitId[] = [];
+  const logLines: TerminalOutputLine[] = [];
+
+  for (const group of groups) {
+    let workingTree = cloneFileMap(nextCommits[currOntoId].tree);
+
+    for (const step of group) {
+      const orig = nextCommits[step.commitId];
+      if (!orig) continue;
+      const parentTree =
+        orig.parentIds[0] && nextCommits[orig.parentIds[0]]
+          ? nextCommits[orig.parentIds[0]].tree
+          : {};
+      const { mergedTree, conflicts } = threeWayMerge(
+        parentTree,
+        workingTree,
+        orig.tree,
+        session.ontoRef,
+        `${orig.id} (${orig.message})`,
+      );
+      if (Object.keys(conflicts).length > 0) {
+        return fail(state, [
+          {
+            type: 'error',
+            text: `变基压缩重放 ${orig.id} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，操作已中止。`,
+          },
+        ]);
+      }
+      workingTree = mergedTree;
+    }
+
+    const isSquashGroup = group.length > 1;
+    const baseEntry = group[0];
+    const combinedMessage = isSquashGroup
+      ? baseEntry.message.trim() ||
+        group
+          .filter((g) => g.action !== 'fixup')
+          .map((g) => g.message)
+          .join(' + ')
+      : baseEntry.message.trim() || nextCommits[baseEntry.commitId]?.message || 'rebased commit';
+
+    const newId = isSquashGroup
+      ? `c${currSeq}`
+      : generateRebasedCommitId(baseEntry.commitId, nextCommits);
+
+    const newNode = createCommitNode({
+      id: newId,
+      message: combinedMessage,
+      parentIds: [currOntoId],
+      tree: workingTree,
+      timestamp: currSeq,
+      author: 'You',
+      rebasedFrom: isSquashGroup ? undefined : baseEntry.commitId,
+      squashedFrom: isSquashGroup ? group.map((g) => g.commitId) : undefined,
+    });
+
+    nextCommits[newId] = newNode;
+    currOntoId = newId;
+    currSeq++;
+    createdIds.push(newId);
+
+    if (isSquashGroup) {
+      logLines.push({
+        type: 'info',
+        text: `Squashed [${group.map((g) => g.commitId).join(' + ')}] -> ${newId} (${newNode.hash}): ${combinedMessage}`,
+      });
+    } else {
+      logLines.push({
+        type: 'info',
+        text: `Picked ${baseEntry.commitId} -> ${newId} (${newNode.hash}): ${combinedMessage}`,
+      });
+    }
+  }
+
+  const finalTree = nextCommits[currOntoId].tree;
+  const nextState: GitRepoState = {
+    ...state,
+    commits: nextCommits,
+    branches: { ...state.branches, [session.originalBranch]: currOntoId },
+    head: { type: 'branch', ref: session.originalBranch },
+    workingDir: cloneFileMap(finalTree),
+    stagingArea: cloneFileMap(finalTree),
+    rebaseState: null,
+    nextCommitSeq: currSeq,
+    reflog: appendReflog(
+      state,
+      currOntoId,
+      'rebase -i',
+      `rebase (finish): returning to refs/heads/${session.originalBranch}`,
+      session.originalBranch,
+    ),
+  };
+
+  return ok(
+    nextState,
+    [
+      ...logLines,
+      {
+        type: 'success',
+        text: `Successfully rebased and updated refs/heads/${session.originalBranch} (${createdIds.join(' -> ')}).`,
+      },
+    ],
+    [
+      {
+        type: 'REBASE_SQUASH',
+        summary: `交互式变基压缩完成 -> ${createdIds.join(' -> ')}`,
+        affectedCommitIds: createdIds,
+      },
+    ],
   );
 }
 
@@ -156,36 +337,36 @@ export function executeCommand(state: GitRepoState, rawInput: string): CommandRe
       return handleRm(state, args);
     case 'resolve':
       return handleResolve(state, args);
+    case 'gh':
+      return handleGhCommand(state, args);
     case 'git':
       return handleGitCommand(state, args);
     default:
       return fail(state, [
         { type: 'error', text: `command not found: ${cmd}` },
-        { type: 'hint', text: '提示：输入 `help` 查看所有支持的 Git 命令与工作区辅助命令。' },
+        { type: 'hint', text: '提示：输入 `help` 查看所有支持的 Git / gh 命令与工作区辅助命令。' },
       ]);
   }
 }
 
 function handleHelp(state: GitRepoState): CommandResult {
   return ok(state, [
-    { type: 'info', text: '=== 常用 Git 命令 ===' },
-    { type: 'muted', text: '  git init                         初始化本地仓库' },
-    { type: 'muted', text: '  git status                       查看工作区 / 暂存区 / 冲突状态' },
-    { type: 'muted', text: '  git add <file | .>               将文件添加到暂存区 (或标记冲突已解决)' },
-    { type: 'muted', text: '  git commit -m "<msg>"            将暂存区快照提交到版本库 (支持 -am)' },
-    { type: 'muted', text: '  git log [--oneline]              查看提交历史' },
-    { type: 'muted', text: '  git diff [--staged]              查看工作区或暂存区差异' },
-    { type: 'muted', text: '  git branch [name | -d name]      查看 / 创建 / 删除分支' },
-    { type: 'muted', text: '  git switch [-c] <branch>         切换或创建并切换分支' },
-    { type: 'muted', text: '  git checkout [-b] <ref>          切换分支或检出指定提交 (分离 HEAD)' },
-    { type: 'muted', text: '  git merge <branch> [--abort]     合并目标分支到当前分支' },
-    { type: 'muted', text: '  git rebase <branch>              将当前分支提交变基重放到目标分支之上' },
-    { type: 'muted', text: '  git remote add origin <url>      关联远程仓库' },
-    { type: 'muted', text: '  git fetch / pull / push          获取 / 拉取合并 / 推送远程更新' },
-    { type: 'info', text: '=== 虚拟工作区与终端辅助命令 ===' },
-    { type: 'muted', text: '  ls / cat <file> / touch <file> / rm <file>' },
-    { type: 'muted', text: '  echo "内容" > <file>  或  edit <file> "内容"' },
-    { type: 'muted', text: '  resolve <file> --ours | --theirs | --both    快速解决合并冲突' },
+    { type: 'info', text: '=== 基础与分支命令 (L1–L5) ===' },
+    { type: 'muted', text: '  git init / status / add <file|.> / commit -m "<msg>"' },
+    { type: 'muted', text: '  git log [--oneline] / diff [--staged]' },
+    { type: 'muted', text: '  git branch [name|-d] / switch [-c] <br> / checkout [-b] <ref>' },
+    { type: 'muted', text: '  git merge <br> [--abort] / rebase <br>' },
+    { type: 'muted', text: '  git remote add origin <url> / fetch / pull / push' },
+    { type: 'info', text: '=== 进阶历史操控与协作命令 (L6–L12) ===' },
+    { type: 'muted', text: '  git cherry-pick <commit>         摘取单个提交应用到当前分支' },
+    { type: 'muted', text: '  git reset --soft|--mixed|--hard <ref>  回退指针/暂存区/工作区' },
+    { type: 'muted', text: '  git revert <commit>              生成反向提交安全撤销公共历史' },
+    { type: 'muted', text: '  git stash [push|pop|apply|list]  储藏与恢复未提交的工作区改动' },
+    { type: 'muted', text: '  git reflog                       查看 HEAD 移动记录并找回孤立提交' },
+    { type: 'muted', text: '  git rebase -i <base>             打开交互式变基压缩编辑器 (或 --squash)' },
+    { type: 'muted', text: '  gh pr create / list / merge      创建并合并模拟 GitHub Pull Request' },
+    { type: 'info', text: '=== 虚拟工作区与终端辅助 ===' },
+    { type: 'muted', text: '  ls / cat / touch / echo ".." > file / edit / rm / resolve' },
     { type: 'muted', text: '  hint / undo / reset / clear' },
   ]);
 }
@@ -208,9 +389,10 @@ function handleCat(state: GitRepoState, args: string[]): CommandResult {
   return ok(
     state,
     lines.map((line) => ({
-      type: line.startsWith('<<<<<<<') || line.startsWith('=======') || line.startsWith('>>>>>>>')
-        ? 'warning'
-        : 'info',
+      type:
+        line.startsWith('<<<<<<<') || line.startsWith('=======') || line.startsWith('>>>>>>>')
+          ? 'warning'
+          : 'info',
       text: line,
     })),
   );
@@ -266,8 +448,7 @@ function handleEdit(state: GitRepoState, args: string[]): CommandResult {
       { type: 'hint', text: '示例：edit app.js "console.log(\'hello\')"' },
     ]);
   }
-  const content = rest.join(' ');
-  return applyDirectFileEdit(state, file, content, false);
+  return applyDirectFileEdit(state, file, rest.join(' '), false);
 }
 
 function handleRm(state: GitRepoState, args: string[]): CommandResult {
@@ -279,7 +460,7 @@ function handleRm(state: GitRepoState, args: string[]): CommandResult {
 function handleResolve(state: GitRepoState, args: string[]): CommandResult {
   const conflicts = getActiveConflicts(state);
   if (Object.keys(conflicts).length === 0) {
-    return fail(state, [{ type: 'error', text: '当前没有任何合并或变基冲突需要解决。' }]);
+    return fail(state, [{ type: 'error', text: '当前没有任何冲突需要解决。' }]);
   }
 
   const [file, strategy] = args;
@@ -311,11 +492,100 @@ function handleResolve(state: GitRepoState, args: string[]): CommandResult {
   return applyDirectFileEdit(state, file, resolvedText, true);
 }
 
+function handleGhCommand(state: GitRepoState, args: string[]): CommandResult {
+  if (args.length === 0 || args[0] !== 'pr') {
+    return fail(state, [
+      { type: 'info', text: 'usage: gh pr <list | create | merge> [options]' },
+      { type: 'hint', text: '示例：gh pr create --title "feat: search"  或  gh pr merge 1 --squash' },
+    ]);
+  }
+
+  const sub = args[1];
+  const rest = args.slice(2);
+
+  if (!sub || sub === 'view') {
+    return {
+      nextState: state,
+      success: true,
+      events: [],
+      output: [{ type: 'info', text: '正在打开模拟 GitHub Pull Requests 面板...' }],
+      openPullRequestModal: true,
+    };
+  }
+
+  if (sub === 'list') {
+    const prs = state.remoteRepo?.pullRequests ?? [];
+    if (prs.length === 0) {
+      return ok(state, [{ type: 'muted', text: 'GitHub 远程仓库暂无 Pull Request。' }]);
+    }
+    return ok(
+      state,
+      prs.map((pr) => ({
+        type: pr.status === 'open' ? 'info' : 'success',
+        text: `#${pr.id} [${pr.status.toUpperCase()}${pr.mergedStrategy ? `:${pr.mergedStrategy}` : ''}] ${pr.title} (${pr.sourceBranch} -> ${pr.targetBranch})`,
+      })),
+    );
+  }
+
+  if (sub === 'create') {
+    const currentBranch = getCurrentBranchName(state) ?? '';
+    let headBranch = currentBranch;
+    let baseBranch = state.remoteRepo?.defaultBranch ?? 'main';
+    let title = '';
+    for (let i = 0; i < rest.length; i++) {
+      if ((rest[i] === '--head' || rest[i] === '-H') && rest[i + 1]) {
+        headBranch = rest[++i];
+      } else if ((rest[i] === '--base' || rest[i] === '-B') && rest[i + 1]) {
+        baseBranch = rest[++i];
+      } else if ((rest[i] === '--title' || rest[i] === '-t') && rest[i + 1]) {
+        title = rest[++i];
+      }
+    }
+    if (!title) {
+      title = `feat: merge ${headBranch} into ${baseBranch}`;
+    }
+    return createPullRequest(state, {
+      sourceBranch: headBranch,
+      targetBranch: baseBranch,
+      title,
+    });
+  }
+
+  if (sub === 'merge') {
+    let strategy: PrMergeStrategy = 'merge';
+    let prId: number | null = null;
+    for (const token of rest) {
+      if (token === '--squash' || token === '-s') strategy = 'squash';
+      else if (token === '--rebase' || token === '-r') strategy = 'rebase';
+      else if (token === '--merge' || token === '-m') strategy = 'merge';
+      else if (/^#?\d+$/.test(token)) prId = Number(token.replace(/^#/, ''));
+    }
+    if (prId === null) {
+      const openPr = (state.remoteRepo?.pullRequests ?? []).find((p) => p.status === 'open');
+      if (!openPr) {
+        return fail(state, [
+          { type: 'error', text: '没有找到可合并的 Open Pull Request，请先 `gh pr create`。' },
+        ]);
+      }
+      prId = openPr.id;
+    }
+    return mergePullRequest(state, prId, strategy);
+  }
+
+  return fail(state, [
+    { type: 'error', text: `unknown gh pr subcommand: ${sub}` },
+    { type: 'hint', text: '支持：gh pr list | gh pr create | gh pr merge <id> --merge|--squash|--rebase' },
+  ]);
+}
+
 function handleGitCommand(state: GitRepoState, args: string[]): CommandResult {
   if (args.length === 0) {
     return fail(state, [
       { type: 'info', text: 'usage: git <command> [<args>]' },
-      { type: 'hint', text: '常用子命令：init, status, add, commit, branch, switch, merge, rebase, remote, pull, push' },
+      {
+        type: 'hint',
+        text: '常用子命令：init, status, add, commit, branch, switch, merge, rebase, cherry-pick, reset, revert, stash, reflog, remote, pull, push',
+      },
     ]);
   }
 
@@ -343,6 +613,16 @@ function handleGitCommand(state: GitRepoState, args: string[]): CommandResult {
       return handleGitMerge(state, rest);
     case 'rebase':
       return handleGitRebase(state, rest);
+    case 'cherry-pick':
+      return handleGitCherryPick(state, rest);
+    case 'reset':
+      return handleGitReset(state, rest);
+    case 'revert':
+      return handleGitRevert(state, rest);
+    case 'stash':
+      return handleGitStash(state, rest);
+    case 'reflog':
+      return handleGitReflog(state, rest);
     case 'remote':
       return handleRemoteCommand(state, rest);
     case 'fetch': {
@@ -376,7 +656,9 @@ function handleGitInit(state: GitRepoState, args: string[]): CommandResult {
   const bIdx = args.indexOf('-b');
   if (bIdx !== -1 && args[bIdx + 1]) {
     if (!isValidBranchName(args[bIdx + 1])) {
-      return fail(state, [{ type: 'error', text: `fatal: '${args[bIdx + 1]}' is not a valid branch name.` }]);
+      return fail(state, [
+        { type: 'error', text: `fatal: '${args[bIdx + 1]}' is not a valid branch name.` },
+      ]);
     }
     defaultBranch = args[bIdx + 1];
   }
@@ -393,13 +675,18 @@ function handleGitInit(state: GitRepoState, args: string[]): CommandResult {
     stagingArea: {},
     branches: { [defaultBranch]: null },
     head: { type: 'branch', ref: defaultBranch },
+    stashes: state.stashes ?? [],
+    reflog: state.reflog ?? [],
   };
 
   return ok(
     nextState,
     [
       { type: 'success', text: `Initialized empty Git repository in ~/project/.git/` },
-      { type: 'muted', text: `默认分支已设为 '${defaultBranch}'（HEAD -> ${defaultBranch}，尚未产生首次提交）。` },
+      {
+        type: 'muted',
+        text: `默认分支已设为 '${defaultBranch}'（HEAD -> ${defaultBranch}，尚未产生首次提交）。`,
+      },
     ],
     [{ type: 'INIT', summary: `初始化了本地 Git 仓库 (默认分支 ${defaultBranch})` }],
   );
@@ -445,6 +732,11 @@ function handleGitStatus(state: GitRepoState): CommandResult {
     output.push({ type: 'muted', text: 'No commits yet' });
   }
 
+  const stashCount = state.stashes?.length ?? 0;
+  if (stashCount > 0) {
+    output.push({ type: 'muted', text: `Stashed entries: ${stashCount} (可用 \`git stash list\` 查看)` });
+  }
+
   if (state.mergeState) {
     output.push({
       type: 'warning',
@@ -457,11 +749,29 @@ function handleGitStatus(state: GitRepoState): CommandResult {
   } else if (state.rebaseState) {
     output.push({
       type: 'warning',
-      text: `interactive rebase in progress; onto ${state.rebaseState.ontoCommitId}`,
+      text: `rebase in progress; onto ${state.rebaseState.ontoCommitId}`,
     });
     output.push({
       type: 'hint',
       text: '  (解决冲突后运行 `git add <file>` 并 `git rebase --continue`，或 `git rebase --abort`)',
+    });
+  } else if (state.cherryPickState) {
+    output.push({
+      type: 'warning',
+      text: `cherry-pick in progress (${state.cherryPickState.sourceCommitId})`,
+    });
+    output.push({
+      type: 'hint',
+      text: '  (解决冲突后运行 `git add <file>` 并 `git cherry-pick --continue`，或 `--abort`)',
+    });
+  } else if (state.revertState) {
+    output.push({
+      type: 'warning',
+      text: `revert in progress (${state.revertState.targetCommitId})`,
+    });
+    output.push({
+      type: 'hint',
+      text: '  (解决冲突后运行 `git add <file>` 并 `git revert --continue`，或 `--abort`)',
     });
   }
 
@@ -496,7 +806,7 @@ function handleGitStatus(state: GitRepoState): CommandResult {
     }
   }
 
-  if (diff.isClean && !state.mergeState && !state.rebaseState) {
+  if (diff.isClean && !hasActiveMultiStepOp(state)) {
     output.push({ type: 'success', text: 'nothing to commit, working tree clean' });
   }
 
@@ -527,11 +837,17 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
     : args;
 
   const nextStaging = cloneFileMap(state.stagingArea);
-  let nextMergeState = state.mergeState
+  const nextMergeState = state.mergeState
     ? { ...state.mergeState, conflicts: { ...state.mergeState.conflicts } }
     : null;
-  let nextRebaseState = state.rebaseState
+  const nextRebaseState = state.rebaseState
     ? { ...state.rebaseState, conflicts: { ...state.rebaseState.conflicts } }
+    : null;
+  const nextCherryPickState = state.cherryPickState
+    ? { ...state.cherryPickState, conflicts: { ...state.cherryPickState.conflicts } }
+    : null;
+  const nextRevertState = state.revertState
+    ? { ...state.revertState, conflicts: { ...state.revertState.conflicts } }
     : null;
 
   const stagedList: string[] = [];
@@ -543,7 +859,9 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
     const conflict = activeConflicts[path];
 
     if (!inWork && !inStage && !conflict) {
-      return fail(state, [{ type: 'error', text: `fatal: pathspec '${path}' did not match any files` }]);
+      return fail(state, [
+        { type: 'error', text: `fatal: pathspec '${path}' did not match any files` },
+      ]);
     }
 
     if (conflict && !conflict.resolved) {
@@ -555,16 +873,25 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
           },
           {
             type: 'hint',
-            text: `请先点击右侧工作区中的 "${path}" 打开冲突解决面板，或执行 \`resolve ${path} --ours|--theirs|--both\`。`,
+            text: `请先点击工作区中的 "${path}" 打开冲突解决面板，或执行 \`resolve ${path} --ours|--theirs|--both\`。`,
           },
         ]);
       }
 
-      if (nextMergeState && nextMergeState.conflicts[path]) {
+      if (nextMergeState?.conflicts[path]) {
         nextMergeState.conflicts[path] = { ...nextMergeState.conflicts[path], resolved: true };
       }
-      if (nextRebaseState && nextRebaseState.conflicts[path]) {
+      if (nextRebaseState?.conflicts[path]) {
         nextRebaseState.conflicts[path] = { ...nextRebaseState.conflicts[path], resolved: true };
+      }
+      if (nextCherryPickState?.conflicts[path]) {
+        nextCherryPickState.conflicts[path] = {
+          ...nextCherryPickState.conflicts[path],
+          resolved: true,
+        };
+      }
+      if (nextRevertState?.conflicts[path]) {
+        nextRevertState.conflicts[path] = { ...nextRevertState.conflicts[path], resolved: true };
       }
       resolvedList.push(path);
     }
@@ -585,6 +912,8 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
     stagingArea: nextStaging,
     mergeState: nextMergeState,
     rebaseState: nextRebaseState,
+    cherryPickState: nextCherryPickState,
+    revertState: nextRevertState,
   };
 
   const output: TerminalOutputLine[] = [];
@@ -603,6 +932,16 @@ function handleGitAdd(state: GitRepoState, args: string[]): CommandResult {
         output.push({
           type: 'hint',
           text: '所有冲突已解决！现在请执行 `git rebase --continue` 继续变基。',
+        });
+      } else if (nextState.cherryPickState) {
+        output.push({
+          type: 'hint',
+          text: '所有冲突已解决！现在请执行 `git cherry-pick --continue` 完成摘取。',
+        });
+      } else if (nextState.revertState) {
+        output.push({
+          type: 'hint',
+          text: '所有冲突已解决！现在请执行 `git revert --continue` 完成撤销提交。',
         });
       }
     }
@@ -631,6 +970,16 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
   if (state.rebaseState) {
     return fail(state, [
       { type: 'error', text: '当前正处于 rebase 过程中，解决冲突并 `git add` 后请运行 `git rebase --continue`。' },
+    ]);
+  }
+  if (state.cherryPickState) {
+    return fail(state, [
+      { type: 'error', text: '当前正处于 cherry-pick 过程中，请运行 `git cherry-pick --continue`。' },
+    ]);
+  }
+  if (state.revertState) {
+    return fail(state, [
+      { type: 'error', text: '当前正处于 revert 过程中，请运行 `git revert --continue`。' },
     ]);
   }
 
@@ -669,9 +1018,8 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
     }
   }
 
-  let workingStaging = cloneFileMap(state.stagingArea);
+  const workingStaging = cloneFileMap(state.stagingArea);
   if (autoStageTracked) {
-    // Stage modifications/deletions of already tracked files only
     for (const path of Object.keys(workingStaging)) {
       if (path in state.workingDir) {
         workingStaging[path] = state.workingDir[path];
@@ -685,13 +1033,14 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
   const headTree = getHeadTree(state);
   const currentBranch = getCurrentBranchName(state);
 
-  // Merge commit completion
   if (state.mergeState) {
     const finalMsg =
       message?.trim() ||
       `Merge branch '${state.mergeState.sourceBranch}' into ${currentBranch ?? 'HEAD'}`;
     const newId = `c${state.nextCommitSeq}`;
-    const parentIds = headId ? [headId, state.mergeState.sourceCommitId] : [state.mergeState.sourceCommitId];
+    const parentIds = headId
+      ? [headId, state.mergeState.sourceCommitId]
+      : [state.mergeState.sourceCommitId];
     const newCommit = createCommitNode({
       id: newId,
       message: finalMsg,
@@ -716,6 +1065,7 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
       head: nextHead,
       mergeState: null,
       nextCommitSeq: state.nextCommitSeq + 1,
+      reflog: appendReflog(state, newId, 'commit (merge)', finalMsg),
     };
 
     return ok(
@@ -734,7 +1084,6 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  // Normal commit
   if (!message || !message.trim()) {
     return fail(state, [
       { type: 'error', text: 'error: 请使用 -m 参数填写提交信息。' },
@@ -784,6 +1133,12 @@ function handleGitCommit(state: GitRepoState, args: string[]): CommandResult {
     branches: nextBranches,
     head: nextHead,
     nextCommitSeq: state.nextCommitSeq + 1,
+    reflog: appendReflog(
+      state,
+      newId,
+      headId ? 'commit' : 'commit (initial)',
+      newCommit.message,
+    ),
   };
 
   const rootTag = headId ? '' : ' (root-commit)';
@@ -810,10 +1165,11 @@ function handleGitLog(state: GitRepoState, args: string[]): CommandResult {
   const oneline = args.includes('--oneline');
   const headId = resolveHeadCommitId(state);
   if (!headId) {
-    return fail(state, [{ type: 'error', text: `fatal: your current branch does not have any commits yet` }]);
+    return fail(state, [
+      { type: 'error', text: `fatal: your current branch does not have any commits yet` },
+    ]);
   }
 
-  // Gather commits reachable from HEAD sorted newest first
   const visited = new Set<CommitId>();
   const queue: CommitId[] = [headId];
   visited.add(headId);
@@ -888,7 +1244,6 @@ function handleGitDiff(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  // Only compare tracked files (present in stagingArea) against workingDir
   const trackedWorking: FileMap = {};
   for (const path of Object.keys(state.stagingArea)) {
     if (path in state.workingDir) {
@@ -906,7 +1261,6 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
   const err = requireInit(state);
   if (err) return err;
 
-  // List branches
   if (args.length === 0 || args[0] === '-a' || args[0] === '--all' || args[0] === '-v') {
     const showAll = args.includes('-a') || args.includes('--all');
     const verbose = args.includes('-v');
@@ -935,7 +1289,6 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
     return ok(state, output);
   }
 
-  // Delete branch: -d or -D
   if (args[0] === '-d' || args[0] === '-D') {
     const force = args[0] === '-D';
     const target = args[1];
@@ -969,7 +1322,6 @@ function handleGitBranch(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  // Create branch
   const newBranch = args[0];
   if (!isValidBranchName(newBranch)) {
     return fail(state, [{ type: 'error', text: `fatal: '${newBranch}' is not a valid branch name.` }]);
@@ -1005,8 +1357,8 @@ function checkoutCommitFiles(state: GitRepoState, targetCommitId: CommitId | nul
   nextWorkingDir: FileMap;
   nextStagingArea: FileMap;
 } {
-  const targetTree = targetCommitId && state.commits[targetCommitId] ? state.commits[targetCommitId].tree : {};
-  // Preserve untracked files that don't collide with targetTree
+  const targetTree =
+    targetCommitId && state.commits[targetCommitId] ? state.commits[targetCommitId].tree : {};
   const nextWorkingDir = cloneFileMap(targetTree);
   for (const [path, content] of Object.entries(state.workingDir)) {
     if (!(path in state.stagingArea) && !(path in targetTree)) {
@@ -1020,9 +1372,9 @@ function checkoutCommitFiles(state: GitRepoState, targetCommitId: CommitId | nul
 }
 
 function checkDirtyBeforeSwitch(state: GitRepoState, targetCommitId: CommitId | null): CommandResult | null {
-  if (state.mergeState || state.rebaseState) {
+  if (hasActiveMultiStepOp(state)) {
     return fail(state, [
-      { type: 'error', text: 'error: 当前存在未完成的合并或变基操作，无法切换分支。' },
+      { type: 'error', text: 'error: 当前存在未完成的合并/变基/摘取操作，无法切换分支。' },
     ]);
   }
 
@@ -1032,8 +1384,14 @@ function checkDirtyBeforeSwitch(state: GitRepoState, targetCommitId: CommitId | 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: Your local changes to tracked files would be overwritten by checkout/switch.' },
-      { type: 'hint', text: '提示：请先 `git commit` 提交当前改动，或回退后再切换分支。' },
+      {
+        type: 'error',
+        text: 'error: Your local changes to tracked files would be overwritten by checkout/switch.',
+      },
+      {
+        type: 'hint',
+        text: '提示：你可以先 `git commit` 提交改动，或用 `git stash` 暂存工作区现场后再切换分支！',
+      },
     ]);
   }
   return null;
@@ -1050,20 +1408,32 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
   if (args[0] === '-c' || args[0] === '--create') {
     const newBranch = args[1];
     if (!newBranch || !isValidBranchName(newBranch)) {
-      return fail(state, [{ type: 'error', text: `fatal: '${newBranch ?? ''}' is not a valid branch name.` }]);
+      return fail(state, [
+        { type: 'error', text: `fatal: '${newBranch ?? ''}' is not a valid branch name.` },
+      ]);
     }
     if (newBranch in state.branches) {
-      return fail(state, [{ type: 'error', text: `fatal: a branch named '${newBranch}' already exists` }]);
+      return fail(state, [
+        { type: 'error', text: `fatal: a branch named '${newBranch}' already exists` },
+      ]);
     }
     const headId = resolveHeadCommitId(state);
     if (!headId) {
       return fail(state, [{ type: 'error', text: 'fatal: 当前还没有提交，请先完成首次 commit。' }]);
     }
+    const prevBranch = getCurrentBranchName(state) ?? headId;
 
     const nextState: GitRepoState = {
       ...state,
       branches: { ...state.branches, [newBranch]: headId },
       head: { type: 'branch', ref: newBranch },
+      reflog: appendReflog(
+        state,
+        headId,
+        'checkout',
+        `moving from ${prevBranch} to ${newBranch}`,
+        newBranch,
+      ),
     };
 
     return ok(
@@ -1077,7 +1447,10 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
   if (!(targetBranch in state.branches)) {
     return fail(state, [
       { type: 'error', text: `fatal: invalid reference: ${targetBranch}` },
-      { type: 'hint', text: `分支 '${targetBranch}' 不存在。如需创建并切换，请运行 \`git switch -c ${targetBranch}\`。` },
+      {
+        type: 'hint',
+        text: `分支 '${targetBranch}' 不存在。如需创建并切换，请运行 \`git switch -c ${targetBranch}\`。`,
+      },
     ]);
   }
 
@@ -1089,12 +1462,20 @@ function handleGitSwitch(state: GitRepoState, args: string[]): CommandResult {
   const dirtyErr = checkDirtyBeforeSwitch(state, targetId);
   if (dirtyErr) return dirtyErr;
 
+  const prevLabel = getCurrentBranchName(state) ?? resolveHeadCommitId(state) ?? 'HEAD';
   const { nextWorkingDir, nextStagingArea } = checkoutCommitFiles(state, targetId);
   const nextState: GitRepoState = {
     ...state,
     workingDir: nextWorkingDir,
     stagingArea: nextStagingArea,
     head: { type: 'branch', ref: targetBranch },
+    reflog: appendReflog(
+      state,
+      targetId,
+      'checkout',
+      `moving from ${prevLabel} to ${targetBranch}`,
+      targetBranch,
+    ),
   };
 
   return ok(
@@ -1130,20 +1511,34 @@ function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
   const targetCommitId = resolveRef(state, target);
   if (!targetCommitId || !state.commits[targetCommitId]) {
     return fail(state, [
-      { type: 'error', text: `error: pathspec '${target}' did not match any branch or commit known to git` },
-      { type: 'hint', text: `提示：可用 \`git branch\` 查看分支，或 \`git checkout -b ${target}\` 创建新分支。` },
+      {
+        type: 'error',
+        text: `error: pathspec '${target}' did not match any branch or commit known to git`,
+      },
+      {
+        type: 'hint',
+        text: `提示：可用 \`git branch\` 查看分支，或 \`git checkout -b ${target}\` 创建新分支。`,
+      },
     ]);
   }
 
   const dirtyErr = checkDirtyBeforeSwitch(state, targetCommitId);
   if (dirtyErr) return dirtyErr;
 
+  const prevLabel = getCurrentBranchName(state) ?? resolveHeadCommitId(state) ?? 'HEAD';
   const { nextWorkingDir, nextStagingArea } = checkoutCommitFiles(state, targetCommitId);
   const nextState: GitRepoState = {
     ...state,
     workingDir: nextWorkingDir,
     stagingArea: nextStagingArea,
     head: { type: 'detached', commitId: targetCommitId },
+    reflog: appendReflog(
+      state,
+      targetCommitId,
+      'checkout',
+      `moving from ${prevLabel} to ${targetCommitId} (detached)`,
+      null,
+    ),
   };
 
   return ok(
@@ -1151,15 +1546,15 @@ function handleGitCheckout(state: GitRepoState, args: string[]): CommandResult {
     [
       { type: 'warning', text: `Note: switching to '${target}' (${targetCommitId}).` },
       { type: 'warning', text: "You are in 'detached HEAD' state (分离头指针状态)." },
-      { type: 'muted', text: `HEAD is now at ${targetCommitId} ${state.commits[targetCommitId].message}` },
+      {
+        type: 'muted',
+        text: `HEAD is now at ${targetCommitId} ${state.commits[targetCommitId].message}`,
+      },
     ],
     [{ type: 'CHECKOUT', summary: `分离 HEAD 检出提交 ${targetCommitId}`, affectedCommitIds: [targetCommitId] }],
   );
 }
 
-/**
- * Shared internal merge routine used by both `git merge` and `git pull`.
- */
 function executeMergeIntoHead(
   state: GitRepoState,
   sourceLabel: string,
@@ -1169,7 +1564,6 @@ function executeMergeIntoHead(
   const currentBranch = getCurrentBranchName(state);
 
   if (!headId) {
-    // Unborn branch: fast-forward directly to targetId
     const targetNode = state.commits[targetId];
     const nextBranches = { ...state.branches };
     if (currentBranch) nextBranches[currentBranch] = targetId;
@@ -1179,6 +1573,7 @@ function executeMergeIntoHead(
         branches: nextBranches,
         workingDir: cloneFileMap(targetNode.tree),
         stagingArea: cloneFileMap(targetNode.tree),
+        reflog: appendReflog(state, targetId, 'merge', `Fast-forward to ${sourceLabel}`),
       },
       [{ type: 'success', text: `Fast-forward to ${targetId} (${sourceLabel})` }],
       [{ type: 'MERGE_FF', summary: `快进至 ${targetId}`, affectedCommitIds: [targetId] }],
@@ -1189,7 +1584,6 @@ function executeMergeIntoHead(
     return ok(state, [{ type: 'info', text: 'Already up to date.' }]);
   }
 
-  // Case 1: Fast-Forward merge!
   if (isAncestor(state.commits, headId, targetId)) {
     const targetNode = state.commits[targetId];
     const nextBranches = { ...state.branches };
@@ -1208,6 +1602,7 @@ function executeMergeIntoHead(
         head: nextHead,
         workingDir: nextWorkingDir,
         stagingArea: nextStagingArea,
+        reflog: appendReflog(state, targetId, 'merge', `${sourceLabel}: Fast-forward`),
       },
       [
         { type: 'info', text: `Updating ${headId}..${targetId}` },
@@ -1218,7 +1613,6 @@ function executeMergeIntoHead(
     );
   }
 
-  // Case 2: 3-Way Merge!
   const lcaId = findLCA(state.commits, headId, targetId);
   const baseTree = lcaId && state.commits[lcaId] ? state.commits[lcaId].tree : {};
   const oursTree = state.commits[headId].tree;
@@ -1248,17 +1642,19 @@ function executeMergeIntoHead(
     };
 
     const output: TerminalOutputLine[] = [
-      ...conflictPaths.map((p): TerminalOutputLine => ({
-        type: 'error',
-        text: `CONFLICT (content): Merge conflict in ${p}`,
-      })),
+      ...conflictPaths.map(
+        (p): TerminalOutputLine => ({
+          type: 'error',
+          text: `CONFLICT (content): Merge conflict in ${p}`,
+        }),
+      ),
       {
         type: 'error',
         text: 'Automatic merge failed; fix conflicts and then commit the result.',
       },
       {
         type: 'hint',
-        text: `提示：可点击右侧工作区标红的冲突文件打开「冲突解决器」，或在终端运行 \`cat ${conflictPaths[0]}\` 查看冲突标记，再用 \`resolve ${conflictPaths[0]} --ours|--theirs|--both\` 解决，最后 \`git add\` + \`git commit\`！`,
+        text: `提示：可点击工作区标红的冲突文件打开「冲突解决器」，或在终端运行 \`cat ${conflictPaths[0]}\` 与 \`resolve ${conflictPaths[0]} --ours|--theirs|--both\` 解决，最后 \`git add\` + \`git commit\`！`,
       },
     ];
 
@@ -1275,7 +1671,6 @@ function executeMergeIntoHead(
     };
   }
 
-  // Clean 3-way merge -> auto-create 2-parent merge commit
   const newId = `c${state.nextCommitSeq}`;
   const msg = `Merge '${sourceLabel}' into ${currentBranch ?? 'HEAD'}`;
   const newCommit = createCommitNode({
@@ -1303,6 +1698,7 @@ function executeMergeIntoHead(
       branches: nextBranches,
       head: nextHead,
       nextCommitSeq: state.nextCommitSeq + 1,
+      reflog: appendReflog(state, newId, 'merge', msg),
     },
     [
       { type: 'success', text: `Merge made by the 'ort' strategy (三方合并成功).` },
@@ -1337,7 +1733,7 @@ function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  if (state.mergeState || state.rebaseState) {
+  if (hasActiveMultiStepOp(state)) {
     return fail(state, [
       { type: 'error', text: 'error: 当前存在未完成的合并或变基操作，请先解决冲突或 --abort。' },
     ]);
@@ -1346,7 +1742,7 @@ function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先 commit 后再执行 merge。' },
+      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先 commit 或 stash 后再执行 merge。' },
     ]);
   }
 
@@ -1359,9 +1755,6 @@ function handleGitMerge(state: GitRepoState, args: string[]): CommandResult {
   return executeMergeIntoHead(state, targetRef, targetId);
 }
 
-/**
- * Helper to replay a list of commits onto `ontoCommitId` during rebase.
- */
 function replayRebaseCommits(
   state: GitRepoState,
   ontoBranch: string,
@@ -1370,7 +1763,7 @@ function replayRebaseCommits(
   originalHeadId: CommitId,
   commitsToReplay: CommitId[],
 ): CommandResult {
-  let currCommits = { ...state.commits };
+  const currCommits = { ...state.commits };
   let currOntoId = ontoCommitId;
   let currSeq = state.nextCommitSeq;
   const createdIds: CommitId[] = [];
@@ -1381,7 +1774,6 @@ function replayRebaseCommits(
     const origNode = currCommits[cid];
     if (!origNode) continue;
 
-    // Skip merge commits in linear replay if any
     const parentTree =
       origNode.parentIds[0] && currCommits[origNode.parentIds[0]]
         ? currCommits[origNode.parentIds[0]].tree
@@ -1422,10 +1814,12 @@ function replayRebaseCommits(
         events: [{ type: 'REBASE_CONFLICT', summary: `变基重放 ${cid} 时产生冲突` }],
         output: [
           ...logLines,
-          ...conflictPaths.map((p): TerminalOutputLine => ({
-            type: 'error',
-            text: `CONFLICT (content): Merge conflict in ${p} while replaying ${cid}`,
-          })),
+          ...conflictPaths.map(
+            (p): TerminalOutputLine => ({
+              type: 'error',
+              text: `CONFLICT (content): Merge conflict in ${p} while replaying ${cid}`,
+            }),
+          ),
           {
             type: 'hint',
             text: '请解决冲突并执行 `git add <file>` 后运行 `git rebase --continue`（或 `git rebase --abort` 撤销）。',
@@ -1455,7 +1849,6 @@ function replayRebaseCommits(
     });
   }
 
-  // All commits replayed cleanly! Move branch pointer to new tip.
   const nextBranches = { ...state.branches, [originalBranch]: currOntoId };
   const finalTree = currCommits[currOntoId].tree;
 
@@ -1468,6 +1861,13 @@ function replayRebaseCommits(
     stagingArea: cloneFileMap(finalTree),
     rebaseState: null,
     nextCommitSeq: currSeq,
+    reflog: appendReflog(
+      state,
+      currOntoId,
+      'rebase',
+      `rebase (finish): returning to refs/heads/${originalBranch}`,
+      originalBranch,
+    ),
   };
 
   return ok(
@@ -1499,7 +1899,7 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
 
   if (args.length === 0) {
     return fail(state, [
-      { type: 'error', text: 'usage: git rebase <branch> | --continue | --abort' },
+      { type: 'error', text: 'usage: git rebase [-i | --squash] <base> | --continue | --abort' },
     ]);
   }
 
@@ -1529,7 +1929,10 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
     }
     if (hasUnresolvedConflicts(state)) {
       return fail(state, [
-        { type: 'error', text: 'error: 仍有未解决的冲突，请先解决冲突并 `git add` 后再运行 `git rebase --continue`。' },
+        {
+          type: 'error',
+          text: 'error: 仍有未解决的冲突，请先解决冲突并 `git add` 后再运行 `git rebase --continue`。',
+        },
       ]);
     }
     const rs = state.rebaseState;
@@ -1564,8 +1967,8 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  if (state.mergeState || state.rebaseState) {
-    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并或变基操作。' }]);
+  if (hasActiveMultiStepOp(state)) {
+    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并/变基/摘取操作。' }]);
   }
 
   const diff = computeWorkspaceDiff(state);
@@ -1587,10 +1990,92 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
     return fail(state, [{ type: 'error', text: 'error: 当前分支还没有任何提交。' }]);
   }
 
-  const ontoRef = args[0];
+  // Parse flags: -i / --interactive / --squash / -m <msg>
+  let interactive = false;
+  let directSquash = false;
+  let squashMsg: string | null = null;
+  let ontoRef = '';
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-i' || a === '--interactive') {
+      interactive = true;
+    } else if (a === '--squash') {
+      directSquash = true;
+    } else if (a === '-m' && args[i + 1]) {
+      squashMsg = args[++i];
+    } else if (!a.startsWith('-')) {
+      ontoRef = a;
+    }
+  }
+
+  if (!ontoRef) {
+    return fail(state, [
+      { type: 'error', text: 'usage: git rebase [-i | --squash] <base-branch|HEAD~N>' },
+    ]);
+  }
+
   const ontoId = resolveRef(state, ontoRef);
   if (!ontoId || !state.commits[ontoId]) {
     return fail(state, [{ type: 'error', text: `fatal: invalid upstream '${ontoRef}'` }]);
+  }
+
+  const lcaId = findLCA(state.commits, headId, ontoId);
+  const toReplayNodes = getCommitRange(state.commits, lcaId, headId).filter(
+    (n) => n.parentIds.length <= 1,
+  );
+
+  // Interactive rebase (`git rebase -i <base>`)
+  if (interactive) {
+    if (toReplayNodes.length === 0) {
+      return ok(state, [{ type: 'info', text: '没有需要交互式变基的提交。' }]);
+    }
+    const session: InteractiveRebaseSession = {
+      ontoRef,
+      ontoCommitId: ontoId,
+      originalBranch: currentBranch,
+      originalHeadId: headId,
+      entries: toReplayNodes.map((n, idx) => ({
+        commitId: n.id,
+        action: idx === 0 ? 'pick' : 'pick',
+        message: n.message,
+      })),
+    };
+    return {
+      nextState: state,
+      success: true,
+      events: [],
+      openInteractiveRebase: session,
+      output: [
+        {
+          type: 'info',
+          text: `已打开交互式变基计划编辑器（基底：${ontoRef} [${ontoId}]，共 ${toReplayNodes.length} 个提交）。`,
+        },
+        {
+          type: 'hint',
+          text: '提示：可在弹窗中将后续提交设为 squash / fixup 压缩为 1 个干净提交，也可直接在终端运行 `git rebase --squash ' + ontoRef + ' -m "提交信息"`！',
+        },
+      ],
+    };
+  }
+
+  // Direct CLI squash (`git rebase --squash <base> [-m "..."]`)
+  if (directSquash) {
+    if (toReplayNodes.length === 0) {
+      return ok(state, [{ type: 'info', text: '当前分支没有可压缩的新提交。' }]);
+    }
+    const session: InteractiveRebaseSession = {
+      ontoRef,
+      ontoCommitId: ontoId,
+      originalBranch: currentBranch,
+      originalHeadId: headId,
+      entries: toReplayNodes.map((n, idx) => ({
+        commitId: n.id,
+        action: idx === 0 ? 'pick' : 'squash',
+        message: idx === 0 && squashMsg ? squashMsg : n.message,
+      })),
+    };
+    return executeInteractiveRebasePlan(state, session, session.entries);
   }
 
   if (headId === ontoId || isAncestor(state.commits, ontoId, headId)) {
@@ -1605,33 +2090,708 @@ function handleGitRebase(state: GitRepoState, args: string[]): CommandResult {
         branches: { ...state.branches, [currentBranch]: ontoId },
         workingDir: cloneFileMap(ontoTree),
         stagingArea: cloneFileMap(ontoTree),
+        reflog: appendReflog(state, ontoId, 'rebase', `Fast-forward to ${ontoRef}`, currentBranch),
       },
       [{ type: 'success', text: `Fast-forwarded ${currentBranch} to ${ontoRef} (${ontoId}).` }],
       [{ type: 'REBASE', summary: `快进变基 ${currentBranch} -> ${ontoId}`, affectedCommitIds: [ontoId] }],
     );
   }
 
-  const lcaId = findLCA(state.commits, headId, ontoId);
-  const toReplayNodes = getCommitRange(state.commits, lcaId, headId).filter(
-    (n) => n.parentIds.length <= 1,
+  return replayRebaseCommits(
+    state,
+    ontoRef,
+    ontoId,
+    currentBranch,
+    headId,
+    toReplayNodes.map((n) => n.id),
   );
-  const toReplayIds = toReplayNodes.map((n) => n.id);
-
-  return replayRebaseCommits(state, ontoRef, ontoId, currentBranch, headId, toReplayIds);
 }
 
-function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
+/**
+ * git cherry-pick <commit...> | --continue | --abort
+ */
+function applyCherryPickList(state: GitRepoState, commitIds: CommitId[]): CommandResult {
+  let currState = state;
+  const createdIds: CommitId[] = [];
+  const logLines: TerminalOutputLine[] = [];
+
+  for (let i = 0; i < commitIds.length; i++) {
+    const srcId = commitIds[i];
+    const srcNode = currState.commits[srcId];
+    const headId = resolveHeadCommitId(currState);
+    if (!srcNode || !headId) continue;
+
+    const parentTree =
+      srcNode.parentIds[0] && currState.commits[srcNode.parentIds[0]]
+        ? currState.commits[srcNode.parentIds[0]].tree
+        : {};
+    const headTree = currState.commits[headId].tree;
+    const currentBranch = getCurrentBranchName(currState);
+    const oursLabel = currentBranch ? `HEAD (${currentBranch})` : `HEAD (${headId})`;
+
+    const { mergedTree, workingTree, conflicts } = threeWayMerge(
+      parentTree,
+      headTree,
+      srcNode.tree,
+      oursLabel,
+      `${srcNode.id} (${srcNode.message})`,
+    );
+
+    if (Object.keys(conflicts).length > 0) {
+      const conflictPaths = Object.keys(conflicts);
+      return {
+        nextState: {
+          ...currState,
+          workingDir: workingTree,
+          stagingArea: mergedTree,
+          cherryPickState: {
+            sourceCommitId: srcId,
+            remainingCommitIds: commitIds.slice(i + 1),
+            conflicts,
+          },
+        },
+        success: false,
+        events: [{ type: 'CHERRY_PICK_CONFLICT', summary: `摘取 ${srcId} 时产生冲突` }],
+        output: [
+          ...logLines,
+          ...conflictPaths.map(
+            (p): TerminalOutputLine => ({
+              type: 'error',
+              text: `CONFLICT (content): Merge conflict in ${p} while cherry-picking ${srcId}`,
+            }),
+          ),
+          {
+            type: 'hint',
+            text: '请解决冲突并 `git add <file>` 后执行 `git cherry-pick --continue`（或 `--abort`）。',
+          },
+        ],
+      };
+    }
+
+    const newId = generateRebasedCommitId(srcNode.id, currState.commits);
+    const newCommit = createCommitNode({
+      id: newId,
+      message: srcNode.message,
+      parentIds: [headId],
+      tree: mergedTree,
+      timestamp: currState.nextCommitSeq,
+      author: srcNode.author,
+      rebasedFrom: srcNode.id,
+    });
+
+    const nextBranches = { ...currState.branches };
+    let nextHead = currState.head;
+    if (currState.head.type === 'branch') {
+      nextBranches[currState.head.ref] = newId;
+    } else {
+      nextHead = { type: 'detached', commitId: newId };
+    }
+
+    currState = {
+      ...currState,
+      commits: { ...currState.commits, [newId]: newCommit },
+      branches: nextBranches,
+      head: nextHead,
+      workingDir: cloneFileMap(mergedTree),
+      stagingArea: cloneFileMap(mergedTree),
+      cherryPickState: null,
+      nextCommitSeq: currState.nextCommitSeq + 1,
+      reflog: appendReflog(currState, newId, 'cherry-pick', srcNode.message),
+    };
+
+    createdIds.push(newId);
+    logLines.push({
+      type: 'success',
+      text: `[${currentBranch ?? 'detached HEAD'} ${newId} (${newCommit.hash})] ${newCommit.message}`,
+    });
+    logLines.push({
+      type: 'muted',
+      text: `已将 ${srcId} 的改动精准复制到当前分支，生成新提交 ${newId}。`,
+    });
+  }
+
+  return ok(currState, logLines, [
+    {
+      type: 'CHERRY_PICK',
+      summary: `cherry-pick 生成新提交 ${createdIds.join(', ')}`,
+      affectedCommitIds: createdIds,
+    },
+  ]);
+}
+
+function handleGitCherryPick(state: GitRepoState, args: string[]): CommandResult {
   const err = requireInit(state);
   if (err) return err;
 
-  if (state.mergeState || state.rebaseState) {
+  if (args.length === 0) {
+    return fail(state, [
+      { type: 'error', text: 'usage: git cherry-pick <commit...> | --continue | --abort' },
+    ]);
+  }
+
+  if (args[0] === '--abort') {
+    if (!state.cherryPickState) {
+      return fail(state, [{ type: 'error', text: 'error: no cherry-pick in progress' }]);
+    }
+    const headTree = getHeadTree(state);
+    return ok(
+      {
+        ...state,
+        workingDir: cloneFileMap(headTree),
+        stagingArea: cloneFileMap(headTree),
+        cherryPickState: null,
+      },
+      [{ type: 'info', text: '已中止 cherry-pick，工作区已恢复至 HEAD。' }],
+    );
+  }
+
+  if (args[0] === '--continue') {
+    if (!state.cherryPickState) {
+      return fail(state, [{ type: 'error', text: 'error: no cherry-pick in progress' }]);
+    }
+    if (hasUnresolvedConflicts(state)) {
+      return fail(state, [
+        { type: 'error', text: 'error: 仍有未解决的冲突，请解决并 `git add` 后再 `--continue`。' },
+      ]);
+    }
+    const cp = state.cherryPickState;
+    const srcNode = state.commits[cp.sourceCommitId];
+    const headId = resolveHeadCommitId(state);
+    if (!srcNode || !headId) {
+      return fail(state, [{ type: 'error', text: '内部错误：找不到 cherry-pick 源提交。' }]);
+    }
+    const newId = generateRebasedCommitId(srcNode.id, state.commits);
+    const newCommit = createCommitNode({
+      id: newId,
+      message: srcNode.message,
+      parentIds: [headId],
+      tree: cloneFileMap(state.stagingArea),
+      timestamp: state.nextCommitSeq,
+      author: srcNode.author,
+      rebasedFrom: srcNode.id,
+    });
+    const nextBranches = { ...state.branches };
+    let nextHead = state.head;
+    if (state.head.type === 'branch') nextBranches[state.head.ref] = newId;
+    else nextHead = { type: 'detached', commitId: newId };
+
+    const intermediate: GitRepoState = {
+      ...state,
+      commits: { ...state.commits, [newId]: newCommit },
+      branches: nextBranches,
+      head: nextHead,
+      cherryPickState: null,
+      nextCommitSeq: state.nextCommitSeq + 1,
+      reflog: appendReflog(state, newId, 'cherry-pick', srcNode.message),
+    };
+
+    if (cp.remainingCommitIds.length > 0) {
+      return applyCherryPickList(intermediate, cp.remainingCommitIds);
+    }
+    return ok(
+      intermediate,
+      [{ type: 'success', text: `已完成 cherry-pick，生成提交 ${newId}: ${newCommit.message}` }],
+      [{ type: 'CHERRY_PICK', summary: `完成 cherry-pick -> ${newId}`, affectedCommitIds: [newId] }],
+    );
+  }
+
+  if (hasActiveMultiStepOp(state)) {
+    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并/变基操作。' }]);
+  }
+
+  const diff = computeWorkspaceDiff(state);
+  if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
+    return fail(state, [
+      { type: 'error', text: 'error: 工作区或暂存区有未提交改动，请先提交或 stash 后再 cherry-pick。' },
+    ]);
+  }
+
+  const headId = resolveHeadCommitId(state);
+  if (!headId) {
+    return fail(state, [{ type: 'error', text: 'error: 当前分支尚无任何提交。' }]);
+  }
+
+  const resolvedIds: CommitId[] = [];
+  for (const ref of args) {
+    const cid = resolveRef(state, ref);
+    if (!cid || !state.commits[cid]) {
+      return fail(state, [{ type: 'error', text: `fatal: bad revision '${ref}'` }]);
+    }
+    resolvedIds.push(cid);
+  }
+
+  return applyCherryPickList(state, resolvedIds);
+}
+
+/**
+ * git reset [--soft | --mixed | --hard] [<ref>]
+ */
+function handleGitReset(state: GitRepoState, args: string[]): CommandResult {
+  const err = requireInit(state);
+  if (err) return err;
+
+  let mode: 'soft' | 'mixed' | 'hard' = 'mixed';
+  let targetRef = 'HEAD';
+
+  for (const arg of args) {
+    if (arg === '--soft') mode = 'soft';
+    else if (arg === '--mixed') mode = 'mixed';
+    else if (arg === '--hard') mode = 'hard';
+    else if (arg.startsWith('-')) {
+      return fail(state, [{ type: 'error', text: `error: unknown option '${arg}'` }]);
+    } else {
+      targetRef = arg;
+    }
+  }
+
+  const targetId = resolveRef(state, targetRef);
+  if (!targetId || !state.commits[targetId]) {
+    return fail(state, [
+      { type: 'error', text: `fatal: ambiguous argument '${targetRef}': unknown revision` },
+      { type: 'hint', text: '示例：git reset --soft HEAD~1  或  git reset --hard c2  或  git reset --hard HEAD@{1}' },
+    ]);
+  }
+
+  const targetNode = state.commits[targetId];
+  const nextBranches = { ...state.branches };
+  let nextHead = state.head;
+  if (state.head.type === 'branch') {
+    nextBranches[state.head.ref] = targetId;
+  } else {
+    nextHead = { type: 'detached', commitId: targetId };
+  }
+
+  const nextStagingArea =
+    mode === 'soft' ? cloneFileMap(state.stagingArea) : cloneFileMap(targetNode.tree);
+  const nextWorkingDir =
+    mode === 'hard' ? cloneFileMap(targetNode.tree) : cloneFileMap(state.workingDir);
+
+  const nextState: GitRepoState = {
+    ...state,
+    branches: nextBranches,
+    head: nextHead,
+    stagingArea: nextStagingArea,
+    workingDir: nextWorkingDir,
+    mergeState: mode === 'soft' ? state.mergeState : null,
+    rebaseState: mode === 'hard' ? null : state.rebaseState,
+    cherryPickState: mode === 'soft' ? state.cherryPickState : null,
+    revertState: mode === 'soft' ? state.revertState : null,
+    reflog: appendReflog(state, targetId, `reset --${mode}`, `moving to ${targetRef}`),
+  };
+
+  const modeHint =
+    mode === 'soft'
+      ? '（--soft：仅移动分支/HEAD 指针，原提交改动已保留在「暂存区」）'
+      : mode === 'mixed'
+        ? '（--mixed：移动指针并重置暂存区，原改动保留在「工作区」未暂存）'
+        : '（--hard：指针、暂存区与工作区全部强行对齐至目标提交快照！）';
+
+  return ok(
+    nextState,
+    [
+      {
+        type: 'success',
+        text: `HEAD is now at ${targetId} (${targetNode.hash}) ${targetNode.message}`,
+      },
+      { type: 'muted', text: modeHint },
+    ],
+    [{ type: 'RESET', summary: `reset --${mode} 到 ${targetId}`, affectedCommitIds: [targetId] }],
+  );
+}
+
+/**
+ * git revert <commit> | --continue | --abort
+ */
+function handleGitRevert(state: GitRepoState, args: string[]): CommandResult {
+  const err = requireInit(state);
+  if (err) return err;
+
+  if (args.length === 0) {
+    return fail(state, [
+      { type: 'error', text: 'usage: git revert <commit> | --continue | --abort' },
+    ]);
+  }
+
+  if (args[0] === '--abort') {
+    if (!state.revertState) {
+      return fail(state, [{ type: 'error', text: 'error: no revert in progress' }]);
+    }
+    const headTree = getHeadTree(state);
+    return ok(
+      {
+        ...state,
+        workingDir: cloneFileMap(headTree),
+        stagingArea: cloneFileMap(headTree),
+        revertState: null,
+      },
+      [{ type: 'info', text: '已中止 revert，工作区已恢复至 HEAD。' }],
+    );
+  }
+
+  if (args[0] === '--continue') {
+    if (!state.revertState) {
+      return fail(state, [{ type: 'error', text: 'error: no revert in progress' }]);
+    }
+    if (hasUnresolvedConflicts(state)) {
+      return fail(state, [
+        { type: 'error', text: 'error: 仍有未解决的冲突，请解决并 `git add` 后再 `--continue`。' },
+      ]);
+    }
+    const targetNode = state.commits[state.revertState.targetCommitId];
+    const headId = resolveHeadCommitId(state);
+    if (!targetNode || !headId) {
+      return fail(state, [{ type: 'error', text: '内部错误：找不到 revert 目标提交。' }]);
+    }
+    const newId = `c${state.nextCommitSeq}`;
+    const msg = `Revert "${targetNode.message}"`;
+    const newCommit = createCommitNode({
+      id: newId,
+      message: msg,
+      parentIds: [headId],
+      tree: cloneFileMap(state.stagingArea),
+      timestamp: state.nextCommitSeq,
+    });
+    const nextBranches = { ...state.branches };
+    let nextHead = state.head;
+    if (state.head.type === 'branch') nextBranches[state.head.ref] = newId;
+    else nextHead = { type: 'detached', commitId: newId };
+
+    return ok(
+      {
+        ...state,
+        commits: { ...state.commits, [newId]: newCommit },
+        branches: nextBranches,
+        head: nextHead,
+        revertState: null,
+        nextCommitSeq: state.nextCommitSeq + 1,
+        reflog: appendReflog(state, newId, 'revert', msg),
+      },
+      [{ type: 'success', text: `已完成 revert，生成新提交 ${newId}: ${msg}` }],
+      [{ type: 'REVERT', summary: `完成 revert -> ${newId}`, affectedCommitIds: [newId] }],
+    );
+  }
+
+  if (hasActiveMultiStepOp(state)) {
     return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并或变基操作。' }]);
   }
 
   const diff = computeWorkspaceDiff(state);
   if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
     return fail(state, [
-      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先提交后再执行 `git pull`。' },
+      { type: 'error', text: 'error: 工作区有未提交改动，请先提交或 stash 后再执行 revert。' },
+    ]);
+  }
+
+  const headId = resolveHeadCommitId(state);
+  if (!headId) {
+    return fail(state, [{ type: 'error', text: 'error: 当前分支尚无任何提交。' }]);
+  }
+
+  const targetRef = args[0];
+  const targetId = resolveRef(state, targetRef);
+  if (!targetId || !state.commits[targetId]) {
+    return fail(state, [{ type: 'error', text: `fatal: bad revision '${targetRef}'` }]);
+  }
+
+  const targetNode = state.commits[targetId];
+  const parentTree =
+    targetNode.parentIds[0] && state.commits[targetNode.parentIds[0]]
+      ? state.commits[targetNode.parentIds[0]].tree
+      : {};
+  const headTree = state.commits[headId].tree;
+  const currentBranch = getCurrentBranchName(state);
+  const oursLabel = currentBranch ? `HEAD (${currentBranch})` : `HEAD (${headId})`;
+
+  // Reverse 3-way merge: base = target.tree, ours = HEAD.tree, theirs = target.parent.tree
+  const { mergedTree, workingTree, conflicts } = threeWayMerge(
+    targetNode.tree,
+    headTree,
+    parentTree,
+    oursLabel,
+    `parent of ${targetNode.id}`,
+  );
+
+  if (Object.keys(conflicts).length > 0) {
+    const conflictPaths = Object.keys(conflicts);
+    return {
+      nextState: {
+        ...state,
+        workingDir: workingTree,
+        stagingArea: mergedTree,
+        revertState: { targetCommitId: targetId, conflicts },
+      },
+      success: false,
+      events: [{ type: 'REVERT_CONFLICT', summary: `revert ${targetId} 时产生冲突` }],
+      output: [
+        ...conflictPaths.map(
+          (p): TerminalOutputLine => ({
+            type: 'error',
+            text: `CONFLICT (content): Merge conflict in ${p} while reverting ${targetId}`,
+          }),
+        ),
+        {
+          type: 'hint',
+          text: '请解决冲突并 `git add <file>` 后执行 `git revert --continue`（或 `--abort`）。',
+        },
+      ],
+    };
+  }
+
+  const newId = `c${state.nextCommitSeq}`;
+  const msg = `Revert "${targetNode.message}"`;
+  const newCommit = createCommitNode({
+    id: newId,
+    message: msg,
+    parentIds: [headId],
+    tree: mergedTree,
+    timestamp: state.nextCommitSeq,
+  });
+
+  const nextBranches = { ...state.branches };
+  let nextHead = state.head;
+  if (state.head.type === 'branch') nextBranches[state.head.ref] = newId;
+  else nextHead = { type: 'detached', commitId: newId };
+
+  return ok(
+    {
+      ...state,
+      commits: { ...state.commits, [newId]: newCommit },
+      branches: nextBranches,
+      head: nextHead,
+      workingDir: cloneFileMap(mergedTree),
+      stagingArea: cloneFileMap(mergedTree),
+      nextCommitSeq: state.nextCommitSeq + 1,
+      reflog: appendReflog(state, newId, 'revert', msg),
+    },
+    [
+      {
+        type: 'success',
+        text: `[${currentBranch ?? 'detached HEAD'} ${newId} (${newCommit.hash})] ${msg}`,
+      },
+      {
+        type: 'muted',
+        text: `安全撤销完成：已用新增的反向提交 ${newId} 抵消 ${targetId} 的改动，原有公共历史完全保留！`,
+      },
+    ],
+    [{ type: 'REVERT', summary: `安全撤销 ${targetId} -> 生成 ${newId}`, affectedCommitIds: [newId] }],
+  );
+}
+
+/**
+ * git stash [push [-m "<msg>"] | pop | apply | list | drop | clear]
+ */
+function handleGitStash(state: GitRepoState, args: string[]): CommandResult {
+  const err = requireInit(state);
+  if (err) return err;
+
+  const sub = args[0] ?? 'push';
+  const stashes = state.stashes ?? [];
+
+  if (sub === 'list') {
+    if (stashes.length === 0) {
+      return ok(state, [{ type: 'muted', text: '(储藏栈为空 — 没有已储藏的记录)' }]);
+    }
+    return ok(
+      state,
+      stashes.map((s, idx) => ({
+        type: 'info',
+        text: `stash@{${idx}}: On ${s.branch}: ${s.message}`,
+      })),
+    );
+  }
+
+  if (sub === 'push' || sub === 'save') {
+    if (hasActiveMultiStepOp(state)) {
+      return fail(state, [{ type: 'error', text: 'error: 合并或变基冲突期间无法执行 stash。' }]);
+    }
+    const diff = computeWorkspaceDiff(state);
+    if (diff.isClean) {
+      return ok(state, [{ type: 'muted', text: 'No local changes to save (工作区干净，无需储藏)' }]);
+    }
+
+    let customMsg = '';
+    const mIdx = args.indexOf('-m');
+    if (mIdx !== -1 && args[mIdx + 1]) {
+      customMsg = args[mIdx + 1];
+    } else if (sub === 'save' && args[1]) {
+      customMsg = args.slice(1).join(' ');
+    }
+
+    const headId = resolveHeadCommitId(state);
+    const branch = getCurrentBranchName(state) ?? headId ?? 'HEAD';
+    const headMsg = headId && state.commits[headId] ? state.commits[headId].message : 'initial';
+    const message = customMsg || `WIP on ${branch}: ${headId ?? ''} ${headMsg}`.trim();
+
+    const entry: StashEntry = {
+      id: `stash-${Date.now()}-${stashes.length}`,
+      message,
+      branch,
+      headCommitId: headId,
+      workingDir: cloneFileMap(state.workingDir),
+      stagingArea: cloneFileMap(state.stagingArea),
+      timestamp: state.nextCommitSeq + stashes.length,
+    };
+
+    const headTree = getHeadTree(state);
+    const nextState: GitRepoState = {
+      ...state,
+      workingDir: cloneFileMap(headTree),
+      stagingArea: cloneFileMap(headTree),
+      stashes: [entry, ...stashes],
+    };
+
+    return ok(
+      nextState,
+      [
+        { type: 'success', text: `Saved working directory and index state: "${message}"` },
+        { type: 'muted', text: '工作区与暂存区已临时清空恢复至 HEAD，现在可放心切换分支！' },
+      ],
+      [{ type: 'STASH_PUSH', summary: `储藏了工作区改动 (${message})` }],
+    );
+  }
+
+  if (sub === 'pop' || sub === 'apply') {
+    if (stashes.length === 0) {
+      return fail(state, [{ type: 'error', text: 'error: No stash entries found.' }]);
+    }
+    let idx = 0;
+    if (args[1]) {
+      const m = args[1].match(/^(?:stash@\{)?(\d+)\}?$/);
+      if (m) idx = Number(m[1]);
+    }
+    const target = stashes[idx];
+    if (!target) {
+      return fail(state, [{ type: 'error', text: `error: stash@{${idx}} does not exist.` }]);
+    }
+
+    const baseTree =
+      target.headCommitId && state.commits[target.headCommitId]
+        ? state.commits[target.headCommitId].tree
+        : {};
+    const { mergedTree, workingTree, conflicts } = threeWayMerge(
+      baseTree,
+      state.workingDir,
+      target.workingDir,
+      'Updated upstream',
+      `stash@{${idx}}`,
+    );
+
+    if (Object.keys(conflicts).length > 0) {
+      return fail(state, [
+        {
+          type: 'error',
+          text: `CONFLICT: 恢复 stash@{${idx}} 时在 ${Object.keys(conflicts).join(', ')} 发生冲突，已保留储藏记录。`,
+        },
+      ]);
+    }
+
+    const nextStashes =
+      sub === 'pop' ? stashes.filter((_, i) => i !== idx) : stashes;
+
+    const nextState: GitRepoState = {
+      ...state,
+      workingDir: cloneFileMap(workingTree),
+      stagingArea: cloneFileMap(state.stagingArea),
+      stashes: nextStashes,
+    };
+
+    const restoredFiles = Object.keys(mergedTree).filter(
+      (k) => mergedTree[k] !== state.workingDir[k],
+    );
+
+    return ok(
+      nextState,
+      [
+        {
+          type: 'success',
+          text:
+            sub === 'pop'
+              ? `已恢复并弹出 stash@{${idx}} ("${target.message}")`
+              : `已应用 stash@{${idx}} ("${target.message}")`,
+        },
+        ...(restoredFiles.length > 0
+          ? [{ type: 'muted' as const, text: `已还原改动文件：${restoredFiles.join(', ')}` }]
+          : []),
+      ],
+      [{ type: 'STASH_POP', summary: `${sub === 'pop' ? '弹出' : '应用'}了 stash@{${idx}}` }],
+    );
+  }
+
+  if (sub === 'drop') {
+    if (stashes.length === 0) {
+      return fail(state, [{ type: 'error', text: 'error: No stash entries found.' }]);
+    }
+    const dropped = stashes[0];
+    return ok(
+      { ...state, stashes: stashes.slice(1) },
+      [{ type: 'info', text: `Dropped stash@{0} (${dropped.message})` }],
+    );
+  }
+
+  if (sub === 'clear') {
+    return ok({ ...state, stashes: [] }, [{ type: 'info', text: '已清空全部 stash 记录。' }]);
+  }
+
+  return fail(state, [
+    { type: 'error', text: `error: unknown stash subcommand '${sub}'` },
+    { type: 'hint', text: '支持用法：git stash [push [-m "..."] | pop | apply | list | drop]' },
+  ]);
+}
+
+/**
+ * git reflog
+ */
+function handleGitReflog(state: GitRepoState, args: string[]): CommandResult {
+  const err = requireInit(state);
+  if (err) return err;
+
+  const list = state.reflog ?? [];
+  if (list.length === 0) {
+    const headId = resolveHeadCommitId(state);
+    if (!headId || !state.commits[headId]) {
+      return ok(state, [{ type: 'muted', text: '(暂无 reflog 记录)' }]);
+    }
+    const node = state.commits[headId];
+    return ok(
+      state,
+      [{ type: 'info', text: `${node.id} (${node.hash}) HEAD@{0}: initial: ${node.message}` }],
+      [{ type: 'REFLOG', summary: '查看了 HEAD 引用日志 (reflog)' }],
+    );
+  }
+
+  const limit = args[0] === '-n' && args[1] ? Math.max(1, Number(args[1])) : 20;
+  const shown = list.slice(0, limit);
+
+  const output: TerminalOutputLine[] = [
+    ...shown.map((entry, idx): TerminalOutputLine => {
+      const node = state.commits[entry.commitId];
+      const hashStr = node ? node.hash : '???????';
+      return {
+        type: idx === 0 ? 'success' : 'info',
+        text: `${entry.commitId.padEnd(4)} (${hashStr}) HEAD@{${idx}}: ${entry.action}: ${entry.message}`,
+      };
+    }),
+    {
+      type: 'hint',
+      text: '提示：你可以使用 `git reset --hard <commitId>` 或 `git reset --hard HEAD@{1}` 瞬间找回历史提交！',
+    },
+  ];
+
+  return ok(state, output, [{ type: 'REFLOG', summary: '查看了 HEAD 引用日志 (reflog)' }]);
+}
+
+function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
+  const err = requireInit(state);
+  if (err) return err;
+
+  if (hasActiveMultiStepOp(state)) {
+    return fail(state, [{ type: 'error', text: 'error: 当前存在未完成的合并或变基操作。' }]);
+  }
+
+  const diff = computeWorkspaceDiff(state);
+  if (diff.stagedChanges.length > 0 || diff.unstagedChanges.length > 0) {
+    return fail(state, [
+      { type: 'error', text: 'error: 工作区或暂存区有未提交的改动，请先提交或 stash 后再执行 `git pull`。' },
     ]);
   }
 
@@ -1649,7 +2809,6 @@ function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
   const remoteName = positional[0] ?? (Object.keys(state.remotes)[0] || 'origin');
   const branchName = positional[1] ?? currentBranch ?? 'main';
 
-  // Step 1: Fetch from remote
   const fetchRes = performFetch(state, remoteName);
   if (!fetchRes.success) {
     return {
@@ -1675,7 +2834,6 @@ function handleGitPull(state: GitRepoState, args: string[]): CommandResult {
     );
   }
 
-  // Step 2: Integrate via rebase or merge
   const integrateRes = useRebase
     ? handleGitRebase(fetchedState, [trackingKey])
     : executeMergeIntoHead(fetchedState, trackingKey, remoteTip);

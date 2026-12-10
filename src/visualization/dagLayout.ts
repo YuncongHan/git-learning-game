@@ -63,10 +63,10 @@ const ORPHAN_COLOR = '#64748B'; // slate-500
 
 const PADDING_LEFT = 112;
 const PADDING_RIGHT = 110;
-const PADDING_TOP = 74;
-const PADDING_BOTTOM = 52;
-const COL_GAP = 116;
-const LANE_GAP = 86;
+const PADDING_TOP = 64;
+const PADDING_BOTTOM = 40;
+const COL_GAP = 112;
+const LANE_GAP = 76;
 export const NODE_RADIUS = 19;
 
 export function getBranchColor(branchName: string, laneIndex = 0): string {
@@ -343,11 +343,27 @@ export function computeDagLayout(input: DagLayoutInput): DagGraphLayout {
         });
       }
     }
+
+    if (childNode.commit.squashedFrom) {
+      for (const origId of childNode.commit.squashedFrom) {
+        const origNode = nodeMap.get(origId);
+        if (origNode) {
+          edges.push({
+            id: `squash:${origNode.id}->${childNode.id}`,
+            fromId: origNode.id,
+            toId: childNode.id,
+            path: buildCubicPath(origNode.x, origNode.y, childNode.x, childNode.y),
+            kind: 'rebase-trace',
+            color: '#C084FC',
+          });
+        }
+      }
+    }
   }
 
   const nodes = Array.from(nodeMap.values()).sort((a, b) => a.col - b.col || a.lane - b.lane);
   const width = Math.max(460, PADDING_LEFT + maxCol * COL_GAP + PADDING_RIGHT);
-  const height = Math.max(185, PADDING_TOP + maxLane * LANE_GAP + PADDING_BOTTOM);
+  const height = Math.max(138, PADDING_TOP + maxLane * LANE_GAP + PADDING_BOTTOM);
 
   return {
     nodes,

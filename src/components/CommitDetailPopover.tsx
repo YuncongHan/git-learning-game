@@ -67,8 +67,16 @@ export function CommitDetailPopover({
               </span>
               {commit.rebasedFrom && (
                 <span>
-                  变基源自:{' '}
+                  源自提交:{' '}
                   <code className="font-mono text-violet-300">{commit.rebasedFrom}</code>
+                </span>
+              )}
+              {commit.squashedFrom && commit.squashedFrom.length > 0 && (
+                <span>
+                  压缩源自:{' '}
+                  <code className="font-mono text-fuchsia-300">
+                    {commit.squashedFrom.join(' + ')}
+                  </code>
                 </span>
               )}
             </div>

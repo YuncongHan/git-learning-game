@@ -12,6 +12,11 @@ export const GIT_SUBCOMMANDS = [
   'checkout',
   'merge',
   'rebase',
+  'cherry-pick',
+  'reset',
+  'revert',
+  'stash',
+  'reflog',
   'remote',
   'fetch',
   'pull',
@@ -19,6 +24,7 @@ export const GIT_SUBCOMMANDS = [
 ] as const;
 
 export const HELPER_COMMANDS = [
+  'gh',
   'ls',
   'cat',
   'touch',
@@ -66,18 +72,14 @@ export interface AutocompleteResult {
   suggestions: string[];
 }
 
-/**
- * Tab auto-completion for terminal input (git subcommands, branches, files, remotes).
- */
 export function autocompleteInput(input: string, state: GitRepoState): AutocompleteResult {
   const hasTrailingSpace = /\s$/.test(input);
   const parts = input.trim().length > 0 ? input.trim().split(/\s+/) : [];
 
   if (parts.length === 0) {
-    return { completed: input, suggestions: ['git ', ...HELPER_COMMANDS] };
+    return { completed: input, suggestions: ['git ', 'gh ', ...HELPER_COMMANDS.filter((c) => c !== 'gh')] };
   }
 
-  // Completing first token
   if (parts.length === 1 && !hasTrailingSpace) {
     const prefix = parts[0].toLowerCase();
     const candidates = ['git', ...HELPER_COMMANDS].filter((c) => c.startsWith(prefix));
@@ -89,7 +91,6 @@ export function autocompleteInput(input: string, state: GitRepoState): Autocompl
 
   const cmd = parts[0];
 
-  // Completing `git <subcommand>`
   if (cmd === 'git' && ((parts.length === 1 && hasTrailingSpace) || (parts.length === 2 && !hasTrailingSpace))) {
     const prefix = parts.length === 2 ? parts[1].toLowerCase() : '';
     const candidates = GIT_SUBCOMMANDS.filter((s) => s.startsWith(prefix));
@@ -99,7 +100,6 @@ export function autocompleteInput(input: string, state: GitRepoState): Autocompl
     return { completed: input, suggestions: candidates };
   }
 
-  // Completing arguments (files, branches, remotes)
   const lastToken = hasTrailingSpace ? '' : parts[parts.length - 1];
   const basePrefix = hasTrailingSpace
     ? input
@@ -110,13 +110,19 @@ export function autocompleteInput(input: string, state: GitRepoState): Autocompl
     const sub = parts[1];
     if (sub === 'add') {
       pool = ['.', ...Object.keys(state.workingDir).sort()];
-    } else if (sub === 'switch' || sub === 'merge' || sub === 'rebase' || sub === 'branch') {
+    } else if (sub === 'switch' || sub === 'merge' || sub === 'branch') {
       pool = Object.keys(state.branches).sort();
-    } else if (sub === 'checkout') {
+    } else if (sub === 'rebase') {
+      pool = ['-i', '--squash', '--continue', '--abort', 'HEAD~2', 'HEAD~3', ...Object.keys(state.branches).sort()];
+    } else if (sub === 'checkout' || sub === 'cherry-pick' || sub === 'revert') {
       pool = [
-        ...Object.keys(state.branches).sort(),
         ...Object.keys(state.commits).sort(),
+        ...Object.keys(state.branches).sort(),
       ];
+    } else if (sub === 'reset') {
+      pool = ['--soft', '--mixed', '--hard', 'HEAD~1', 'HEAD@{1}', ...Object.keys(state.commits).sort()];
+    } else if (sub === 'stash') {
+      pool = ['push', 'pop', 'apply', 'list', 'drop'];
     } else if (sub === 'push' || sub === 'pull' || sub === 'fetch') {
       if ((parts.length === 2 && hasTrailingSpace) || (parts.length === 3 && !hasTrailingSpace)) {
         pool = [...Object.keys(state.remotes), 'origin'];
@@ -125,6 +131,14 @@ export function autocompleteInput(input: string, state: GitRepoState): Autocompl
       }
     } else if (sub === 'remote') {
       pool = ['add', '-v'];
+    }
+  } else if (cmd === 'gh') {
+    if ((parts.length === 1 && hasTrailingSpace) || (parts.length === 2 && !hasTrailingSpace)) {
+      pool = ['pr'];
+    } else if (parts[1] === 'pr' && ((parts.length === 2 && hasTrailingSpace) || (parts.length === 3 && !hasTrailingSpace))) {
+      pool = ['list', 'create', 'merge'];
+    } else {
+      pool = ['--merge', '--squash', '--rebase', '--title', '--base', '--head'];
     }
   } else if (['cat', 'rm', 'edit', 'resolve'].includes(cmd)) {
     pool = Object.keys(state.workingDir).sort();

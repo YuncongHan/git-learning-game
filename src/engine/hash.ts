@@ -25,7 +25,8 @@ export function computeShortHash(
     h2 ^= ch + ((h1 >>> 5) & 0xff);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
-  const combined = ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
+  const combined =
+    (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
   return combined.slice(0, 7);
 }
 
@@ -37,6 +38,7 @@ export function createCommitNode(params: {
   timestamp: number;
   author?: 'You' | 'Teammate';
   rebasedFrom?: CommitId;
+  squashedFrom?: CommitId[];
 }): CommitNode {
   const treeCopy: FileMap = { ...params.tree };
   const author = params.author ?? 'You';
@@ -57,11 +59,14 @@ export function createCommitNode(params: {
     timestamp: params.timestamp,
     author,
     ...(params.rebasedFrom ? { rebasedFrom: params.rebasedFrom } : {}),
+    ...(params.squashedFrom && params.squashedFrom.length > 0
+      ? { squashedFrom: [...params.squashedFrom] }
+      : {}),
   };
 }
 
 /**
- * Generate a distinct rebased commit id like c3', c3'', etc.
+ * Generate a distinct rebased / cherry-picked commit id like c3', c3'', etc.
  */
 export function generateRebasedCommitId(
   originalId: CommitId,

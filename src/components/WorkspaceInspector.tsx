@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowRight,
   Database,
   FileCode2,
@@ -18,6 +19,7 @@ interface WorkspaceInspectorProps {
   onCreateFile: () => void;
   onEditFile: (path: string, content: string) => void;
   onResolveConflict: (conflict: ConflictEntry) => void;
+  onQuickPopStash?: () => void;
 }
 
 const WORKING_BADGE_UI: Record<
@@ -51,16 +53,18 @@ export function WorkspaceInspector({
   onCreateFile,
   onEditFile,
   onResolveConflict,
+  onQuickPopStash,
 }: WorkspaceInspectorProps) {
   const areas = useMemo(() => buildThreeAreaView(repoState), [repoState]);
   const headCommitId = resolveHeadCommitId(repoState);
+  const stashes = repoState.stashes ?? [];
 
   return (
     <section className="shrink-0 rounded-xl border border-slate-800/90 bg-slate-900/75 p-3 shadow-lg shadow-black/25">
-      <div className="mb-2.5 flex items-center justify-between gap-2">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
           <span>Git 三区文件状态</span>
-          <span className="hidden items-center gap-1 text-[11px] font-normal text-slate-400 sm:inline-flex">
+          <span className="hidden items-center gap-1 text-[11px] font-normal text-slate-400 xl:inline-flex">
             <span>工作区</span>
             <ArrowRight className="h-3 w-3 text-sky-400" />
             <code className="font-mono text-sky-300">git add</code>
@@ -76,20 +80,44 @@ export function WorkspaceInspector({
         <button
           type="button"
           onClick={onCreateFile}
-          className="flex items-center gap-1 rounded-md bg-slate-800 px-2 py-1 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 transition hover:bg-slate-700 cursor-pointer"
+          className="flex items-center gap-1 rounded-md bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 transition hover:bg-slate-700 cursor-pointer touch-manipulation"
         >
           <FilePlus2 className="h-3.5 w-3.5" />
           <span>新建文件</span>
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+      {/* Stash Stack Strip (visible whenever stashes exist) */}
+      {stashes.length > 0 && (
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <Archive className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="font-semibold text-amber-200">
+              储藏栈 ({stashes.length})：
+            </span>
+            <span className="truncate font-mono text-[11px] text-amber-100/90">
+              stash@&#123;0&#125;: {stashes[0].message}
+            </span>
+          </div>
+          {onQuickPopStash && (
+            <button
+              type="button"
+              onClick={onQuickPopStash}
+              className="shrink-0 rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30 cursor-pointer"
+            >
+              git stash pop
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         {/* Column 1: Working Directory */}
-        <div className="flex max-h-[175px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
+        <div className="flex max-h-[168px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-2.5 py-1.5">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
               <FolderOpen className="h-3.5 w-3.5" />
-              工作区 (Working Dir)
+              工作区 (Working)
             </span>
             <span className="font-mono text-[10px] text-slate-500">
               {areas.workingFiles.length}
@@ -97,7 +125,7 @@ export function WorkspaceInspector({
           </div>
           <div className="flex-1 space-y-1 overflow-y-auto p-2">
             {areas.workingFiles.length === 0 ? (
-              <div className="py-4 text-center text-[11px] text-slate-500">工作区为空</div>
+              <div className="py-3 text-center text-[11px] text-slate-500">工作区为空</div>
             ) : (
               areas.workingFiles.map((file) => {
                 const badgeUi = WORKING_BADGE_UI[file.badge];
@@ -112,7 +140,7 @@ export function WorkspaceInspector({
                         onEditFile(file.path, file.content);
                       }
                     }}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition cursor-pointer ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition cursor-pointer touch-manipulation ${
                       file.badge === 'conflict'
                         ? 'bg-rose-950/45 ring-1 ring-rose-500/45 hover:bg-rose-950/70'
                         : 'bg-slate-900/70 hover:bg-slate-800/90'
@@ -129,7 +157,7 @@ export function WorkspaceInspector({
                     <span
                       className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${badgeUi.className}`}
                     >
-                      {file.badge === 'conflict' ? '点击解决冲突' : badgeUi.label}
+                      {file.badge === 'conflict' ? '解决冲突' : badgeUi.label}
                     </span>
                   </button>
                 );
@@ -139,11 +167,11 @@ export function WorkspaceInspector({
         </div>
 
         {/* Column 2: Staging Area (Index) */}
-        <div className="flex max-h-[175px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
+        <div className="flex max-h-[168px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-2.5 py-1.5">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-300">
               <Layers className="h-3.5 w-3.5" />
-              暂存区 (Staging Area)
+              暂存区 (Staging)
             </span>
             <span className="font-mono text-[10px] text-slate-500">
               {repoState.initialized ? areas.stagedFiles.length : '-'}
@@ -151,12 +179,12 @@ export function WorkspaceInspector({
           </div>
           <div className="flex-1 space-y-1 overflow-y-auto p-2">
             {!repoState.initialized ? (
-              <div className="py-4 text-center text-[11px] text-slate-500">
+              <div className="py-3 text-center text-[11px] text-slate-500">
                 运行 <code className="font-mono text-sky-400">git init</code> 后启用
               </div>
             ) : areas.stagedFiles.length === 0 ? (
-              <div className="py-4 text-center text-[11px] text-slate-500">
-                暂无暂存文件（运行 git add）
+              <div className="py-3 text-center text-[11px] text-slate-500">
+                暂无暂存文件（git add）
               </div>
             ) : (
               areas.stagedFiles.map((file) => {
@@ -189,11 +217,11 @@ export function WorkspaceInspector({
         </div>
 
         {/* Column 3: HEAD Commit Snapshot */}
-        <div className="flex max-h-[175px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
+        <div className="flex max-h-[168px] flex-col rounded-lg border border-slate-800 bg-slate-950/75">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-2.5 py-1.5">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
               <Database className="h-3.5 w-3.5" />
-              当前 HEAD 快照
+              HEAD 快照
             </span>
             <span className="font-mono text-[10px] text-emerald-400/80">
               {headCommitId ?? 'none'}
@@ -201,8 +229,8 @@ export function WorkspaceInspector({
           </div>
           <div className="flex-1 space-y-1 overflow-y-auto p-2">
             {!headCommitId ? (
-              <div className="py-4 text-center text-[11px] text-slate-500">
-                尚无提交记录（运行 git commit）
+              <div className="py-3 text-center text-[11px] text-slate-500">
+                尚无提交记录（git commit）
               </div>
             ) : (
               areas.headFiles.map((file) => (

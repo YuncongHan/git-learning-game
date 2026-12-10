@@ -11,6 +11,8 @@ import type {
 export function getActiveConflicts(state: GitRepoState): Record<string, ConflictEntry> {
   if (state.mergeState) return state.mergeState.conflicts;
   if (state.rebaseState) return state.rebaseState.conflicts;
+  if (state.cherryPickState) return state.cherryPickState.conflicts;
+  if (state.revertState) return state.revertState.conflicts;
   return {};
 }
 
